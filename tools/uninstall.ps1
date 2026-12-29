@@ -4,13 +4,13 @@
     [switch]$KeepData
 )
 # ============================================================
-#  w11cat 卸载（中文交互）
-#  · 删除登录自启计划任务
-#  · 结束 watcher 与已注入的开始菜单宿主（下次打开即为纯原生）
-#  · 可选删除配置与日志
+#  w11cat 卸载（安全加固版）
+#  · 只删除属于 w11cat 的计划任务 / 快捷方式 / 进程 / 文件
+#  · 不会无条件删除同名任务或整目录（必须通过 install.json 等身份校验）
 # ============================================================
 $ErrorActionPreference = 'Continue'
 try { $Host.UI.RawUI.WindowTitle = 'w11cat 卸载程序' } catch {}
+. (Join-Path $PSScriptRoot 'security-common.ps1')
 
 $C_TITLE = 'Cyan'; $C_OK = 'Green'; $C_WARN = 'Yellow'; $C_ERR = 'Red'; $C_DIM = 'DarkGray'
 function Line([string]$t = '', [string]$c = 'Gray') { Write-Host $t -ForegroundColor $c }
@@ -19,51 +19,104 @@ function Step([int]$n, [string]$t) { Write-Host ''; Write-Host ("  [{0}] {1}" -f
 function Ok([string]$t) { Write-Host ("      ✓ " + $t) -ForegroundColor $C_OK }
 function Warn([string]$t) { Write-Host ("      ! " + $t) -ForegroundColor $C_WARN }
 
+function Remove-OwnFile([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $true }
+    for ($i = 0; $i -lt 12; $i++) {
+        try { Remove-Item -LiteralPath $Path -Force -ErrorAction Stop; return $true } catch { Start-Sleep -Milliseconds 200 }
+    }
+    return $false
+}
+
+$uninstallLog = Join-Path $env:LOCALAPPDATA 'w11cat-uninstall.log'
+function ULog([string]$msg) {
+    try {
+        $line = '[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '] ' + $msg + [Environment]::NewLine
+        [System.IO.File]::AppendAllText($uninstallLog, $line, (New-Object System.Text.UTF8Encoding($false)))
+    } catch {}
+}
+
 if (-not $InstallDir) { $InstallDir = Join-Path $env:LOCALAPPDATA 'w11cat' }
+$resolved = Resolve-SafeLocalPath -Path $InstallDir
+if (-not $resolved) {
+    Write-Host ("卸载终止：安装目录路径非法：" + $InstallDir) -ForegroundColor $C_ERR
+    exit 1
+}
+$InstallDir = $resolved
 $dataDir = Join-Path $env:LOCALAPPDATA 'Win11StartCategoryStudio'
 
 try { Clear-Host } catch {}
 Line ''; Line '  ╔══════════════════════════════════════════════════════════════╗' 'Cyan'
 Line '  ║            w11cat · 开始菜单分类管理  卸载程序               ║' 'Cyan'
 Line '  ╚══════════════════════════════════════════════════════════════╝' 'Cyan'
+ULog ("uninstall start installDir=" + $InstallDir)
 
 # ---------- 1. 停止自启 ----------
 Step 1 '移除开机自启'
-$ErrorActionPreference = 'Continue'
-schtasks /Query /TN 'w11cat' *> $null
-$taskExists = ($LASTEXITCODE -eq 0)
-if ($taskExists) {
-    schtasks /Delete /TN 'w11cat' /F *> $null
-    Ok '已删除计划任务 w11cat'
+$task = Get-ScheduledTask -TaskName 'w11cat' -ErrorAction SilentlyContinue
+if ($task) {
+    if (Test-W11CatTaskOwned -Task $task) {
+        try {
+            Unregister-ScheduledTask -TaskName 'w11cat' -Confirm:$false -ErrorAction Stop
+            Ok '已删除属于 w11cat 的计划任务'
+            ULog 'removed owned scheduled task w11cat'
+        } catch {
+            Warn ("删除计划任务失败：" + $_.Exception.Message)
+            ULog ("failed to remove task: " + $_.Exception.Message)
+        }
+    } else {
+        Warn '发现同名计划任务但并非 w11cat 创建，已拒绝删除'
+        ULog 'refused to delete foreign scheduled task w11cat'
+    }
 } else { Line '      · 未发现计划任务（可能已移除）' $C_DIM }
-$ErrorActionPreference = 'Continue'
-$lnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'w11cat.lnk'
-if (Test-Path $lnk) { Remove-Item $lnk -Force; Ok '已删除启动目录快捷方式' }
 
-# ---------- 2. 结束常驻进程 ----------
+$lnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'w11cat.lnk'
+if (Test-Path -LiteralPath $lnk) {
+    $removeLnk = $false
+    try {
+        $ws = New-Object -ComObject WScript.Shell
+        $sc = $ws.CreateShortcut($lnk)
+        $target = [string]$sc.TargetPath
+        $argsText = [string]$sc.Arguments
+        if ($argsText -match [regex]::Escape($InstallDir) -and ($argsText -match '(?i)watch\.ps1' -or $argsText -match '(?i)w11cat')) { $removeLnk = $true }
+        if ([System.IO.Path]::GetFileName($target) -ieq 'w11cat-watch.exe') { $removeLnk = $true }
+    } catch {}
+    if ($removeLnk) { Remove-Item -LiteralPath $lnk -Force -ErrorAction SilentlyContinue; Ok '已删除启动目录快捷方式'; ULog 'removed own startup shortcut' }
+    else { Warn '启动目录存在 w11cat.lnk，但目标不是本 w11cat，已保留'; ULog 'kept foreign startup shortcut' }
+}
+
+# ---------- 2. 结束常驻进程（仅限本安装目录） ----------
 Step 2 '结束常驻跟随进程'
 $killed = 0
-Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" |
-    Where-Object { $_.CommandLine -like '*watch.ps1*' } |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; $killed++ }
-Get-Process 'w11cat-watch' -ErrorAction SilentlyContinue |
-    ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue; $killed++ }
-if ($killed -gt 0) { Ok ("已结束 " + $killed + " 个 watcher 进程") } else { Line '      · 没有正在运行的 watcher' $C_DIM }
+$ourWatcher = Join-Path $InstallDir 'w11cat-watch.exe'
+foreach ($p in @(Get-Process -Name 'w11cat-watch' -ErrorAction SilentlyContinue)) {
+    try {
+        if ($p.Path -and ((Resolve-SafeLocalPath -Path $p.Path) -ieq $ourWatcher)) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            $killed++
+        }
+    } catch {}
+}
+$watcherCmd = Join-Path $InstallDir 'watch.ps1'
+$legacy = Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and ($_.CommandLine.IndexOf($watcherCmd, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) }
+foreach ($lp in @($legacy)) { Stop-Process -Id $lp.ProcessId -Force -ErrorAction SilentlyContinue; $killed++ }
+if ($killed -gt 0) { Ok ("已结束 " + $killed + " 个本安装的 watcher 进程"); ULog ("stopped watchers=" + $killed) }
+else { Line '      · 没有正在运行的本安装 watcher' $C_DIM }
 
 # ---------- 3. 卸载注入 ----------
 Step 3 '卸载开始菜单中的注入模块'
-$hosts = Get-Process StartMenuExperienceHost -ErrorAction SilentlyContinue
 $any = $false
-foreach ($h in $hosts) {
+foreach ($h in @(Get-Process -Name 'StartMenuExperienceHost' -ErrorAction SilentlyContinue)) {
     $has = $false
-    try { $has = [bool]($h.Modules | Where-Object { $_.ModuleName -like 'w11cat*' }) } catch {}
+    try { $has = [bool]($h.Modules | Where-Object { $_.ModuleName -eq 'w11cat.dll' }) } catch {}
     if ($has) {
-        try { Stop-Process -Id $h.Id -Force -ErrorAction Stop; Ok ("已结束已注入宿主 pid=" + $h.Id + "（下次打开开始菜单为纯原生）"); $any = $true } catch { Warn ("无法结束 pid=" + $h.Id) }
+        try { Stop-Process -Id $h.Id -Force -ErrorAction Stop; Ok ("已结束已注入宿主 pid=" + $h.Id + "（下次打开开始菜单为纯原生）"); $any = $true; ULog ("stopped injected host pid=" + $h.Id) }
+        catch { Warn ("无法结束 pid=" + $h.Id) }
     }
 }
 if (-not $any) { Line '      · 未发现加载了 w11cat 的宿主' $C_DIM }
 
-# ---------- 4. 清理数据 ----------
+# ---------- 4. 清理数据（仅删除 w11cat 自己的文件） ----------
 Step 4 '清理配置与日志'
 $del = $false
 if (-not $Unattended) {
@@ -72,14 +125,70 @@ if (-not $Unattended) {
     do { $sel = Read-Host '      请输入 1 或 2' } while ($sel -notin @('1', '2'))
     $del = ($sel -eq '1')
 } else { $del = (-not $KeepData) }
-if ($del -and (Test-Path $dataDir)) { Remove-Item $dataDir -Recurse -Force; Ok '已删除配置与日志' }
-elseif (Test-Path $dataDir) { Line '      · 已保留配置与日志' $C_DIM }
+if ($del) {
+    foreach ($name in @('config.json', 'settings.json')) {
+        [void](Remove-OwnFile -Path (Join-Path $dataDir $name))
+    }
+    foreach ($name in @('w11cat.log', 'w11cat.log.old')) {
+        [void](Remove-OwnFile -Path (Join-Path $dataDir ('logs\' + $name)))
+    }
+    foreach ($d in @((Join-Path $dataDir 'logs'), $dataDir)) {
+        if (Test-Path -LiteralPath $d -PathType Container) {
+            try { if (@(Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue).Count -eq 0) { Remove-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue } } catch {}
+        }
+    }
+    Ok '已删除 w11cat 的配置与日志文件'
+    ULog 'removed config/log files'
+} elseif (Test-Path -LiteralPath $dataDir) { Line '      · 已保留配置与日志' $C_DIM }
 
-# ---------- 5. 删除程序文件 ----------
+# ---------- 5. 删除程序文件（身份校验后只删本程序文件） ----------
 Step 5 '删除程序文件'
-if (Test-Path $InstallDir) {
-    try { Remove-Item $InstallDir -Recurse -Force -ErrorAction Stop; Ok ("已删除：" + $InstallDir) }
-    catch { Warn ("删除失败（文件可能被占用）：" + $InstallDir) }
+$owned = Test-InstallDirOwned -InstallDir $InstallDir
+if (-not $owned) {
+    $legacyOwned = (Test-Path -LiteralPath (Join-Path $InstallDir 'w11cat.dll')) -and
+                   (Test-Path -LiteralPath (Join-Path $InstallDir 'w11cat-watch.exe')) -and
+                   (Test-Path -LiteralPath (Join-Path $InstallDir 'uninstall.ps1'))
+    $owned = $legacyOwned
+}
+if (Test-Path -LiteralPath $InstallDir) {
+    if (-not $owned) {
+        Warn '安装目录缺少 w11cat 身份标记且不是已知旧版布局，已拒绝删除该目录'
+        ULog 'refused to delete directory without ownership marker'
+    } else {
+        $ownFiles = @('w11cat.dll', 'w11cat-watch.exe', 'watch.ps1', 'uninstall.ps1', 'security-common.ps1', 'SHA256SUMS.txt', 'release.json', 'install.json')
+        $removed = 0
+        $failedFiles = @()
+        foreach ($name in $ownFiles) {
+            $p = Join-Path $InstallDir $name
+            if (Test-Path -LiteralPath $p -PathType Leaf) {
+                if (Remove-OwnFile -Path $p) { $removed++ } else { $failedFiles += $name }
+            }
+        }
+        $logsDir = Join-Path $InstallDir 'logs'
+        foreach ($name in @('install.log', 'watch.log', 'w11cat.log', 'w11cat.log.old', 'watch.log.old')) {
+            $p = Join-Path $logsDir $name
+            if (Test-Path -LiteralPath $p -PathType Leaf) {
+                if (Remove-OwnFile -Path $p) { $removed++ } else { $failedFiles += ('logs\' + $name) }
+            }
+        }
+        if ($failedFiles.Count -gt 0) { Warn ("以下文件仍被占用，未能删除：" + ($failedFiles -join ', ')); ULog ("failed to remove files: " + ($failedFiles -join ', ')) }
+        if (Test-Path -LiteralPath $logsDir -PathType Container) {
+            try { if (@(Get-ChildItem -LiteralPath $logsDir -Force -ErrorAction SilentlyContinue).Count -eq 0) { Remove-Item -LiteralPath $logsDir -Force -ErrorAction SilentlyContinue } } catch {}
+        }
+        foreach ($d in @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.PSIsContainer -and $_.Name -like '.stage-*' })) {
+            try { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+        }
+        if (Test-Path -LiteralPath $InstallDir -PathType Container) {
+            $left = @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue)
+            if ($left.Count -eq 0) {
+                Remove-Item -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue
+                Ok ("已删除：" + $InstallDir)
+            } else {
+                Warn ("已删除 w11cat 文件，但目录中还有其它文件，已保留目录：" + $InstallDir)
+            }
+        }
+        ULog ("removed own files=" + $removed)
+    }
 } else { Line '      · 安装目录不存在' $C_DIM }
 
 Line ''
@@ -87,4 +196,6 @@ Rule 'DarkCyan'
 Line '  卸载完成，开始菜单已恢复原生' $C_OK
 Rule 'DarkCyan'
 Line '  按 Win 打开开始菜单即可确认（不再有自定义右键菜单）' 'Gray'
+Line ("  卸载日志：" + $uninstallLog) 'Gray'
 Line ''
+ULog 'uninstall done'

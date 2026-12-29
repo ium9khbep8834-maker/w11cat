@@ -1,85 +1,72 @@
-﻿param(
+param(
     [string]$DllPath = "",
     [int]$IntervalMs = 300,
-    [int]$MaxSeconds = 0
+    [int]$MaxSeconds = 0,
+    [switch]$DevUnsafe
 )
-# 常驻跟随注入：轮询开始菜单宿主，对新出现的宿主自动注入。
-# 关闭本窗口即停止跟随（已注入的宿主继续有效，直到宿主退出）。
+# Resident follower injector (PowerShell fallback). Polls StartMenuExperienceHost
+# and injects the verified DLL through security-common.ps1.
 $ErrorActionPreference = 'Continue'
+. (Join-Path $PSScriptRoot 'security-common.ps1')
+
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $DllPath) {
     $DllPath = Join-Path $root 'dist\w11cat.dll'
-    if (-not (Test-Path $DllPath)) { $DllPath = Join-Path $PSScriptRoot 'w11cat.dll' }
+    if (-not (Test-Path -LiteralPath $DllPath)) { $DllPath = Join-Path $PSScriptRoot 'w11cat.dll' }
 }
-if (-not (Test-Path $DllPath)) { throw "dll not found: $DllPath" }
-$DllPath = (Resolve-Path $DllPath).Path
+$DllPath = Resolve-SafeLocalPath -Path $DllPath -MustExist
+if (-not $DllPath) { throw "DLL not found or unsafe path" }
 
-Add-Type @"
-using System;
-using System.Text;
-using System.Runtime.InteropServices;
-public class W11Injector {
-    [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
-    [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr VirtualAllocEx(IntPtr h, IntPtr addr, UIntPtr size, uint type, uint protect);
-    [DllImport("kernel32.dll", SetLastError=true)] public static extern bool WriteProcessMemory(IntPtr h, IntPtr addr, byte[] buf, UIntPtr size, out UIntPtr written);
-    [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr CreateRemoteThread(IntPtr h, IntPtr attr, UIntPtr stack, IntPtr start, IntPtr param, uint flags, out uint tid);
-    [DllImport("kernel32.dll", SetLastError=true)] public static extern uint WaitForSingleObject(IntPtr h, uint ms);
-    [DllImport("kernel32.dll", SetLastError=true)] public static extern bool GetExitCodeThread(IntPtr h, out uint code);
-    [DllImport("kernel32.dll", SetLastError=true)] public static extern bool CloseHandle(IntPtr h);
-    [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr GetModuleHandleW(string name);
-    [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr LoadLibraryW(string path);
-    [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr GetProcAddress(IntPtr mod, string name);
-    public static string Inject(uint pid, string dll) {
-        IntPtr hp = OpenProcess(0x1FFFFF, false, pid);
-        if (hp == IntPtr.Zero) return "ERR OpenProcess " + Marshal.GetLastWin32Error();
-        IntPtr k32 = GetModuleHandleW("kernel32.dll");
-        IntPtr loadLib = GetProcAddress(k32, "LoadLibraryW");
-        byte[] bytes = Encoding.Unicode.GetBytes(dll + "\0");
-        IntPtr mem = VirtualAllocEx(hp, IntPtr.Zero, (UIntPtr)bytes.Length, 0x3000, 0x04);
-        if (mem == IntPtr.Zero) { CloseHandle(hp); return "ERR VirtualAllocEx " + Marshal.GetLastWin32Error(); }
-        UIntPtr written;
-        if (!WriteProcessMemory(hp, mem, bytes, (UIntPtr)bytes.Length, out written)) { CloseHandle(hp); return "ERR WriteProcessMemory " + Marshal.GetLastWin32Error(); }
-        uint tid;
-        IntPtr th = CreateRemoteThread(hp, IntPtr.Zero, UIntPtr.Zero, loadLib, mem, 0, out tid);
-        if (th == IntPtr.Zero) { CloseHandle(hp); return "ERR CreateRemoteThread " + Marshal.GetLastWin32Error(); }
-        WaitForSingleObject(th, 10000);
-        uint code; GetExitCodeThread(th, out code);
-        CloseHandle(th); CloseHandle(hp);
-        return "OK 0x" + code.ToString("X");
-    }
+$allowed = $false
+$ownCopy = Join-Path $PSScriptRoot 'w11cat.dll'
+if ($DllPath -ieq [System.IO.Path]::GetFullPath($ownCopy)) { $allowed = $true }
+$repoDist = [System.IO.Path]::GetFullPath((Join-Path $root 'dist')).TrimEnd('\') + '\'
+if ($DllPath.StartsWith($repoDist, [System.StringComparison]::OrdinalIgnoreCase)) { $allowed = $true }
+if (-not $allowed) {
+    if (-not $DevUnsafe) { throw "Refusing DLL outside expected install/source directories: $DllPath" }
+    Write-Warning "DEV MODE: custom DLL path accepted: $DllPath"
 }
-"@
+
+$expected = Resolve-DllExpectedHash -DllPath $DllPath -RepoRoot $root
+if (-not $expected -or $expected -notmatch '^[0-9a-fA-F]{64}$') {
+    throw "Missing trusted expected SHA-256 for $DllPath (SHA256SUMS.txt not found or invalid)"
+}
+$expected = $expected.ToLowerInvariant()
+
+Initialize-W11InjectorType
 
 $logDir = Join-Path $PSScriptRoot 'logs'
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $logFile = Join-Path $logDir 'watch.log'
 function WLog([string]$msg) {
-    try { Add-Content -Path $logFile -Encoding UTF8 -Value ("[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss.fff'), $msg) } catch {}
+    try { Add-Content -LiteralPath $logFile -Encoding UTF8 -Value ("[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss.fff'), $msg) } catch {}
 }
-WLog ("watcher start pid=$PID dll=$DllPath")
+WLog ("watcher start pid=$PID dll=$DllPath expectedSha256=$expected")
 
 $done = @{}
 $start = Get-Date
 $loop = 0
+$failCount = 0
 while ($true) {
     if ($MaxSeconds -gt 0 -and ((Get-Date) - $start).TotalSeconds -gt $MaxSeconds) { break }
     $loop++
+    [void][W11CatInjector]::CleanupPending()
     $live = @{}
-    foreach ($p in Get-Process StartMenuExperienceHost -ErrorAction SilentlyContinue) {
+    foreach ($p in @(Get-Process StartMenuExperienceHost -ErrorAction SilentlyContinue)) {
         $id = [int]$p.Id
         $live[$id] = $true
         $needInject = -not $done.ContainsKey($id)
         if (-not $needInject -and ($loop % 10) -eq 0) {
-            # 定期复核：宿主可能重新加载/卸载过模块
             try { $needInject = -not [bool]($p.Modules | Where-Object { $_.ModuleName -eq 'w11cat.dll' }) } catch { $needInject = $false }
         }
         if (-not $needInject) { continue }
-        $r = [W11Injector]::Inject([uint32]$id, $DllPath)
+        $r = [W11CatInjector]::InjectVerified([uint32]$id, $DllPath, $expected)
         if ($r -like 'OK*') {
             $done[$id] = $true
+            $failCount = 0
             WLog ("injected pid=" + $id + " " + $r)
         } else {
-            $failCount = if ($failCount) { $failCount + 1 } else { 1 }
+            $failCount++
             if ($failCount -le 3 -or ($failCount % 100) -eq 0) { WLog ("inject FAILED pid=" + $id + " " + $r + " (try " + $failCount + ")") }
         }
     }

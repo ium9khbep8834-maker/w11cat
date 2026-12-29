@@ -2,7 +2,7 @@
     "product":  "w11cat",
     "version":  "1.0.0",
     "releaseTag":  "v1.0.0",
-    "sourceCommit":  "18416194091e1baa6e75ead6c8cc690ddcb40739",
+    "sourceCommit":  "d75f98a3858f8cfa919b503f39eec111c7e1f895",
     "builtAtUtc":  "2026-12-29T16:42:57Z",
     "toolchain":  {
                       "zig":  "0.15.2",

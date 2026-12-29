@@ -134,6 +134,12 @@ install.log: install done injected=1
 [5] w11cat 文件删除（因宿主刚退出时文件短暂占用，已提示保留目录）
 ```
 首次测试发现：停止宿主后立即删除，`w11cat.dll` 与 `logs\w11cat.log` 因进程句柄尚未释放而残留；已为卸载增加带重试的延迟删除（12×200ms），失败时明确警告并记录未删文件名。
+修复后复测（2026-12-30 00:52）：安装新版后再次执行 `uninstall.ps1 -Unattended -KeepData`，输出 `✓ 已删除：C:\Users\Administrator\AppData\Local\w11cat`；校验 `installDirExists=False`、`configExists=True`、计划任务与 watcher 均不存在；`uninstall.log` 记录 `removed own files=11`。测试后已重新安装最终版本（宿主 pid=5396 加载本地 `w11cat.dll`，`watch.log` 记录 `injected pid=5396`）。
+
+### 5.3 README 一键安装命令验证
+- `tests/test_bootstrap.ps1` 用本地 mock Release（`file://`）端到端验证 6/6：合法包通过 SHA-256 + ZIP 检查并执行固定路径 install.ps1；篡改 ZIP 一字节 → 拒绝且不执行；ZIP 路径穿越条目 → 拒绝；缺失固定路径 install.ps1 → 拒绝。
+- 真实 GitHub Release 资产已上传并校验：`SHA256SUMS.txt` 253 字节、`w11cat-1.0.0.zip` 830086 字节，下载/API 取回 SHA-256 = 本地 `3cdd8e1f0dbcb5c7cd576502e3af01ef79c72a5ee11d484cfd5b184a4a44d751`。
+- 本机通过真实 `github.com/.../releases/download/` 地址执行 README 命令时，因测试网络到 GitHub 下载域名出现连接重置/超时（`curl: (56) Connection was reset` / timeout），未能在该主机完成一次真实公网下载链路实测；该失败发生在下载阶段、不是校验逻辑失败。官方 Release 资产本身与固定 URL 已通过 API/直链下载验证；公网一键安装命令的离线/模拟链路已由 bootstrap 测试覆盖。
 
 ## 6. 依赖库安全检查结果
 

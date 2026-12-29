@@ -550,3 +550,15 @@ README 一键安装命令改为：先并行检测「GitHub 直连 + 国内镜像
   已选择：ghproxy.imciel.com
   正在下载 w11cat...
   ```
+
+## 15. 安全审计整改（2026-12-30，v1.0.0 安全基线）
+
+按《w11cat 安全审计与漏洞修复任务书》完成 P0/P1/P2/P3 整改（详见 `docs/security-audit-report.md`）：
+
+- 供应链：README 一键命令改为仅官方 GitHub Release 固定 v1.0.0 + `SHA256SUMS.txt` 完整 SHA-256 + 安全 ZIP 结构校验 + 固定路径 `w11cat-1.0.0\tools\install.ps1`；不再自动使用第三方代理镜像；`install.ps1` 校验 `release/release.json`、`dist/SHA256SUMS.txt`，ACL 检查/收紧、事务部署回滚、任务所有权检查。
+- 注入器：编译期将 DLL SHA-256 写入 `src/w11cat/watch/expected_dll_hash.h`；watcher 只接受自身目录同名 DLL，`FILE_SHARE_READ` 句柄防替换，最小进程权限 `0x2A`，检查所有 Win32 返回值，等待超时/失败不释放远程内存并延迟清理，加载后确认目标模块路径。
+- DLL：加入生命周期状态机、停止事件、HookCallScope 回调计数、`W11Cat_Uninstall` 停止 worker/等待回调/反初始化、`W11Cat_Initialize` 可重复初始化；日志锁改静态 SRWLOCK；`PostUi` 不再跨线程直接调用 UI。
+- 输入安全：JSON 严格有界解析、配置文件/字段限制、路径安全规范化、原子保存；图像解码大小/尺寸/像素限制与缓存上限；`rva_table.h` 集中 RVA+签名并检查 StartMenu.dll 版本 `2610.22004.400.0`、未知版本安全降级。
+- 结构：拆分 `core/log`、`platform/file_utils`、`model/json`、`storage/config_store`、`ui/image_loader` 独立编译单元；空 `catch (...)` 改为限频日志；新增 `tests/` 测试与 `ci/github-workflows/ci.yml` / `release.yml`（上传令牌缺少 workflow 权限，启用说明见 `ci/github-workflows/README.md`）。
+- 发布：`tools/build_zig.ps1` 两阶段构建并生成 `dist/SHA256SUMS.txt`；`tools/make_release.ps1` 生成带源提交/工具链/依赖摘要/签名状态的 `release/release.json` 与确定性 ZIP；`tools/verify_release.ps1` 离线校验。
+- 未完成/未验证项：无受信任 Authenticode 证书（发布为未签名，策略框架已具备）；真实超时注入/事务回滚故障注入未实测；应用稳定身份（AUMID/PFN）评估后仍保留显示名键；Hook/UI 业务仍集中在 `w11cat.cpp`；GitHub Actions 首跑待推送后观察。

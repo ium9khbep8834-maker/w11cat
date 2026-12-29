@@ -8,36 +8,29 @@
 
 版本：1.0.0
 
-## 功能
-
-| 功能 | 入口 |
-|---|---|
-| 重命名分类 | **直接点卡片下方的名称** → 弹出改名框；或右键卡片 → 重命名分类… |
-| 自定义分类图标（本地图片 / 内置图标） | 右键卡片 → 自定义图标… |
-| 向分类添加应用 / 移除应用 | 右键卡片 → 添加应用… / 移除应用… |
-| 把应用挪到别的分类 | 右键磁贴 → 将「应用」移动到 ▸（挪完不会退出当前展开展示，可接着挪下一个） |
-| 应用原生操作（以管理员身份运行、打开文件位置、固定到任务栏、卸载…） | 右键磁贴 → 原生菜单照常弹出，末尾追加两个二级菜单 |
-| 展开分类（查看该分类全部应用） | 右键卡片 → 打开分类；或点卡片右下角「更多」堆叠方块；或键盘聚焦名称后回车 |
-| 新建 / 删除自定义分类 | 右键卡片 → 新建分类… / 删除分类…；或在「全部」卡片网格空白处右键 → 新建分类… |
-
-所有修改立即生效并自动保存；开始菜单重启、电脑重启后依然有效。
-
-![右键菜单](docs/images/02-context-menu.png)
-
 ## 安装
 
 **一行命令装好**（复制到 **CMD（命令提示符）** 回车即可，全程无需任何输入；如果在 PowerShell 窗口里，先输入 `cmd` 回车再粘贴）：
 
 ```bat
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ProgressPreference='SilentlyContinue';$ua='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';$r='https://github.com/ium9khbep8834-maker/w11cat/archive/refs/heads/master.zip';$c=@(@('GitHub 直连       ','https://codeload.github.com/ium9khbep8834-maker/w11cat/zip/refs/heads/master'),@('gh-proxy.com      ','https://gh-proxy.com/'+$r),@('gh-proxy.org      ','https://gh-proxy.org/'+$r),@('gh.monlor.com     ','https://gh.monlor.com/'+$r),@('ghproxy.imciel.com','https://ghproxy.imciel.com/'+$r),@('ghproxy.net       ','https://ghproxy.net/'+$r));Write-Host '正在检测下载线路...';$sw=[Diagnostics.Stopwatch]::StartNew();$t=@();foreach($x in $c){try{$q=[Net.HttpWebRequest]::Create($x[1]);$q.Method='HEAD';$q.Timeout=2000;$q.ReadWriteTimeout=2000;$q.AllowAutoRedirect=$true;$q.UserAgent=$ua;$ar=$q.BeginGetResponse($null,$null);$t+=@{n=$x[0];u=$x[1];q=$q;ar=$ar;ms=-1;ok=$false}}catch{$t+=@{n=$x[0];u=$x[1];q=$null;ar=$null;ms=-1;ok=$false}}};while($sw.ElapsedMilliseconds -lt 2200 -and (@($t|Where-Object{$_.ms -lt 0}).Count -gt 0)){foreach($o in $t){if($o.ms -lt 0 -and $o.ar -and $o.ar.IsCompleted){$o.ms=[int]$sw.ElapsedMilliseconds;try{$p=$o.q.EndGetResponse($o.ar);$o.ok=(([int]$p.StatusCode -eq 200) -and ($o.ms -le 2000));$p.Close()}catch{$o.ok=$false}}};Start-Sleep -Milliseconds 10};foreach($o in $t){if($o.ok){Write-Host ('[OK]   '+$o.n+' '+$o.ms+' ms') -ForegroundColor Green}elseif($o.ms -lt 0 -or $o.ms -ge 2000){Write-Host ('[FAIL] '+$o.n+' 超时') -ForegroundColor DarkGray}else{Write-Host ('[FAIL] '+$o.n+' 失败') -ForegroundColor DarkGray}};$ok=@($t|Where-Object{$_.ok}|Sort-Object {[int]$_.ms});$pick=if($ok.Count -gt 0){$ok[0]}else{$t[0]};Write-Host '';Write-Host ('已选择：'+($pick.n).Trim());Write-Host '正在下载 w11cat...';$z=$env:TEMP+'\w11cat.zip';$us=@();foreach($o in $ok){$us+=$o};if(@($us|Where-Object{$_.u -eq $t[0].u}).Count -eq 0){$us+=$t[0]};$got=$false;foreach($o in $us){curl.exe -fsSL --connect-timeout 5 --max-time 45 --speed-limit 1024 --speed-time 10 -A $ua -o $z $o.u 2>$null;if($LASTEXITCODE -eq 0 -and (Test-Path $z) -and (((Get-Content $z -Encoding Byte -TotalCount 2) -join ',') -eq '80,75')){$got=$true;break};Write-Host ('[!] '+($o.n).Trim()+' 下载失败，换用备用线路...') -ForegroundColor Yellow};if(-not $got){Write-Host '下载失败，请检查网络后重试' -ForegroundColor Red;exit 1};Write-Host '正在解压并安装...';Expand-Archive $z ($env:TEMP+'\w11cat-src') -Force;& (Get-ChildItem ($env:TEMP+'\w11cat-src') -Recurse -Filter install.ps1|Select-Object -First 1).FullName"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';$ver='1.0.0';$base='https://github.com/ium9khbep8834-maker/w11cat/releases/download/v'+$ver;$zn='w11cat-'+$ver+'.zip';$tmp=Join-Path ([IO.Path]::GetTempPath()) ('w11cat-'+[Guid]::NewGuid().ToString('N'));New-Item -ItemType Directory -Force -Path $tmp|Out-Null;try{Write-Host ('下载来源：官方 GitHub Release v'+$ver+'（固定版本，仅官方直连）');$sums=Join-Path $tmp 'SHA256SUMS.txt';curl.exe -fsSL --connect-timeout 10 --max-time 30 -o $sums ($base+'/SHA256SUMS.txt');if($LASTEXITCODE -ne 0){throw '无法下载发布校验清单 SHA256SUMS.txt'};$line=Get-Content -LiteralPath $sums -Encoding UTF8|Where-Object{$_ -match ('^[0-9a-fA-F]{64}\s+\*?'+[regex]::Escape($zn)+'$')}|Select-Object -First 1;if(-not $line){throw ('发布校验清单中缺少 '+$zn)};$expect=(($line -split '\s+')[0]).ToLowerInvariant();Write-Host ('版本：'+$ver+'    目标文件：'+$zn);Write-Host ('期望 SHA-256：'+$expect);$zip=Join-Path $tmp $zn;Write-Host ('正在从官方 Release 下载 '+$zn+' ...');curl.exe -fsSL --connect-timeout 10 --max-time 180 --speed-limit 1024 --speed-time 30 -o $zip ($base+'/'+$zn);if($LASTEXITCODE -ne 0){throw '下载失败'};$actual=(Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant();if($actual -ne $expect){throw ('SHA-256 校验失败：期望 '+$expect+' 实际 '+$actual+'，已终止安装')};Write-Host ('SHA-256 校验通过：'+$actual);Add-Type -AssemblyName System.IO.Compression;Add-Type -AssemblyName System.IO.Compression.FileSystem;$archive=[IO.Compression.ZipFile]::OpenRead($zip);try{$root=[IO.Path]::GetFullPath($tmp).TrimEnd('\')+'\';$total=[int64]0;$cnt=0;foreach($e in $archive.Entries){$cnt++;if($cnt -gt 500){throw 'ZIP 条目数量超过限制'};$n=$e.FullName;if([string]::IsNullOrEmpty($n) -or $n.Length -gt 1024 -or $n.Contains('\') -or $n.Contains(':') -or $n.StartsWith('/') -or $n -match '[\x00-\x1F]'){throw ('ZIP 包含非法条目：'+$n)};foreach($s in $n.Split('/')){if($s -eq '..' -or $s -eq '.'){throw ('ZIP 包含路径穿越条目：'+$n)}};if($e.Length -lt 0 -or $e.Length -gt 16MB -or ($total+$e.Length) -gt 64MB){throw ('ZIP 条目大小超限：'+$n)};$total+=$e.Length;if(((($e.ExternalAttributes -shr 16) -band 0xF000) -eq 0xA000)){throw ('ZIP 包含符号链接：'+$n)};$tgt=[IO.Path]::GetFullPath([IO.Path]::Combine($root,$n));if(-not $tgt.StartsWith($root,[StringComparison]::OrdinalIgnoreCase)){throw ('ZIP 路径穿越：'+$n)}}}finally{$archive.Dispose()};Write-Host ('ZIP 结构检查通过（'+$cnt+' 个条目）');$out=Join-Path $tmp 'extracted';New-Item -ItemType Directory -Force -Path $out|Out-Null;[IO.Compression.ZipFile]::ExtractToDirectory($zip,$out);$installer=Join-Path $out ('w11cat-'+$ver+'\tools\install.ps1');if(-not (Test-Path -LiteralPath $installer -PathType Leaf)){throw ('安装脚本不存在（固定路径）：'+$installer)};& $installer}finally{if(Test-Path -LiteralPath $tmp){Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue}}"
 ```
 
-命令会先并行检测下载线路（GitHub 直连 + 几个国内镜像，每条最多 2 秒，超时或失败自动跳过），打印结果并选择延时最低的线路下载；下载的文件会校验是否为有效压缩包，失败自动换下一条线路，镜像都不可用时回退 GitHub 直连。之后解压到临时目录 → 自动安装。默认行为：
+这条命令只从项目**官方 GitHub Release（固定版本 v1.0.0）**下载：
 
-- 装到 `%LOCALAPPDATA%\w11cat`
+1. 先下载发布元数据 `SHA256SUMS.txt`，读取压缩包的完整 SHA-256；
+2. 下载 `w11cat-1.0.0.zip` 后校验完整 SHA-256，不一致立即终止（不会自动换源或绕过校验）；
+3. 解压前检查 ZIP 结构（条目数/总大小/单文件大小限制、拒绝路径穿越、绝对路径、盘符、符号链接）；
+4. 从固定路径 `w11cat-1.0.0\tools\install.ps1` 执行安装（不递归搜索脚本）；
+5. `install.ps1` 再校验 `release/release.json`、`dist/SHA256SUMS.txt` 中 DLL/watcher 的 SHA-256 和签名策略，并输出校验结果。
+
+默认行为：
+
+- 装到 `%LOCALAPPDATA%\w11cat`（安装目录 ACL 检查，无其他用户可写权限）
 - 日志默认开启（`%LOCALAPPDATA%\w11cat\logs\w11cat.log`）
 - 注册登录自启：登录 45 秒后启动**无窗口**的跟随注入器，之后每 3 分钟自检一次（开始菜单重启、注入器意外退出都会自动补回来）
 - 立即注入当前开始菜单
+- 只删除/结束属于 w11cat 的计划任务、进程与文件（不会误删无关同名任务）
 
 已把仓库解压到本地的话，也可直接：
 
@@ -50,12 +43,24 @@ powershell -ExecutionPolicy Bypass -File tools\install.ps1
 | 参数 | 作用 |
 |---|---|
 | `-Interactive` | 逐项询问（安装目录 / 是否开日志 / 日志目录） |
-| `-InstallDir "D:\w11cat"` | 指定安装目录 |
+| `-InstallDir "D:\w11cat"` | 指定安装目录（必须是本机绝对路径） |
 | `-NoLog` | 关闭日志 |
 | `-LogDir "D:\logs"` | 指定日志目录 |
 
 装好后按 `Win` 打开开始菜单 → 右下角「视图：类别」→ 即可使用。
 实测环境：Windows 11 26H2 Build 26300 + `StartMenu.dll 2610.22004.400.0`。
+
+## 安全与完整性
+
+- **发布来源固定**：只使用官方 GitHub Release 固定版本（`v1.0.0`），不自动从第三方代理镜像下载后执行。
+- **压缩包完整性**：发布资产 `SHA256SUMS.txt` 提供压缩包 SHA-256，安装命令强制校验，失败即终止。
+- **注入前校验**：`w11cat-watch.exe` 内嵌编译时生成的 `w11cat.dll` SHA-256（`src/w11cat/watch/expected_dll_hash.h`），只允许注入自身安装目录下的 `w11cat.dll`；文件被替换/篡改/路径不符时拒绝注入并写入日志。
+- **最小权限注入**：只申请 `PROCESS_CREATE_THREAD | PROCESS_VM_OPERATION | PROCESS_VM_WRITE`，不使用 `PROCESS_ALL_ACCESS`。
+- **远程线程安全**：检查 `WaitForSingleObject`/`GetExitCodeThread`/`WriteProcessMemory` 返回值；超时或失败时不释放远程线程仍可能使用的参数内存；加载后验证目标进程实际已加载模块。
+- **代码签名说明**：当前版本未配置受信任的 Authenticode 代码签名证书，因此 `release.json` 中 `signature.required=false`、状态为 `NotSigned`，完整性由发布元数据 SHA-256 与固定发布资产校验保证；签名验证框架已内置（支持校验签名链 + 期望发布者 Subject/Thumbprint，配置证书后可在 `release.json` 中开启强制签名）。
+- **本地输入约束**：配置文件大小/JSON 嵌套/元素数量/字符串长度受限；图标文件限制大小、尺寸、像素数并限制缓存容量；非法 JSON/超限图片安全失败，不导致宿主崩溃。
+- **卸载安全**：只清理通过 `install.json` 身份校验的安装目录文件、属于 w11cat 的计划任务/快捷方式/进程。
+- 更完整的审计、修复对照与测试记录见 [docs/security-audit-report.md](docs/security-audit-report.md)。
 
 ## 使用
 
@@ -89,21 +94,24 @@ powershell -ExecutionPolicy Bypass -File tools\install.ps1
 | 路径 | 作用 |
 |---|---|
 | `%LOCALAPPDATA%\Win11StartCategoryStudio\config.json` | 你的所有自定义（分类、改名、图标、应用归属），可手工编辑 |
+| `%LOCALAPPDATA%\w11cat\install.json` | 安装身份标记（版本、来源提交、产物哈希），卸载时用于身份校验 |
 | `%LOCALAPPDATA%\w11cat\logs\w11cat.log` | 扩展日志（超过 4MB 自动轮转为 .old） |
-| `%LOCALAPPDATA%\w11cat\logs\watch.log` | 注入器日志（每次注入结果） |
-| `%LOCALAPPDATA%\w11cat\` | 安装的程序文件（DLL、注入器、卸载脚本） |
+| `%LOCALAPPDATA%\w11cat\logs\watch.log` | 注入器日志（每次注入结果、完整性校验结果） |
+| `%LOCALAPPDATA%\w11cat\logs\install.log` | 安装日志 |
+| `%LOCALAPPDATA%\w11cat-uninstall.log` | 卸载日志 |
+| `%LOCALAPPDATA%\w11cat\` | 安装的程序文件（DLL、注入器、脚本、`SHA256SUMS.txt`、`release.json`） |
 
 ```powershell
-# 卸载（删除计划任务 → 结束注入器与开始菜单宿主 → 询问是否删除配置 → 删除程序目录）
+# 卸载（只清理属于 w11cat 的任务/进程/文件；询问是否删除配置）
 powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\w11cat\uninstall.ps1"
 ```
 
-不想卸载、只想清空自定义：清空 `config.json` 里 `customs`/`renames`/`icons`/`appDest` 四个字段即可。
+不想卸载、只想清空自定义：清空 `config.json` 里 `customs`/`renames`/`icons`/`appDest` 四个字段即可（损坏或非法配置会自动回退默认值，不会崩溃）。
 
 ## 常见问题
 
 **重启电脑后没生效？**
-看 `%LOCALAPPDATA%\w11cat\logs\watch.log` 有没有当天的记录：没有说明计划任务没跑（比如被安全软件禁用），重跑一次安装命令即可。正常时登录 45 秒后自启，最坏 3 分钟内必补上。
+看 `%LOCALAPPDATA%\w11cat\logs\watch.log` 有没有当天的记录：没有说明计划任务没跑（比如被安全软件禁用），重跑一次安装命令即可。正常时登录 45 秒后自启，最坏 3 分钟内必补上。如果日志显示 `integrity REFUSED` / `verify FAILED`，说明 DLL 被替换或路径不符合预期，请重新运行官方 Release 安装命令。
 
 **会不会弹黑窗口？**
 不会。跟随注入器 `w11cat-watch.exe` 是原生无窗口程序，不拉起 PowerShell。
@@ -112,16 +120,27 @@ powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\w11cat\uninstall.ps1
 实测（4 核，开始菜单打开静止）：注入后开始菜单进程 CPU 约 0.1%、内存增量 1–9 MB；注入器常驻 2–5 MB、CPU 约 0.18%。菜单收起时自动降频。
 
 **系统更新后失效？**
-所有 Hook 目标都按「模块基址 + RVA」并逐函数做机器码签名校验；不匹配时只跳过该 Hook 并记日志，界面保持原生、不会崩溃。需要按 `docs/research-log.md` 的方法重新定位偏移再编译。
+所有 Hook 目标都集中在 `src/w11cat/rva_table.h` 并逐函数做机器码签名校验；还会检查 `StartMenu.dll` 版本（仅支持 `2610.22004.400.0`），未知版本或签名不匹配时跳过相关 Hook 并记日志，界面保持原生、不会崩溃。需要按 `docs/research-log.md` 的方法重新定位偏移再编译。
 
-## 从源码构建
+**为什么安装命令要在 CMD 里运行？**
+`powershell -Command "..."` 内部有 PowerShell 变量（`$var`），在 PowerShell 窗口里外层会先展开导致脚本损坏；先输入 `cmd` 回车再粘贴即可（Windows 终端默认可能是 PowerShell）。
+
+## 从源码构建与测试
 
 用 zig 0.15.x + Windows SDK 10.0.22621（无需 Visual Studio）：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\build_zig.ps1 -OutName w11cat
-# 产物：build\w11cat.dll（注入模块）与 build\w11cat-watch.exe（无窗口注入器）
+# 两阶段构建：DLL → 生成 expected_dll_hash.h → watcher；-UpdateDist 同步 dist 与 SHA256SUMS.txt
+powershell -ExecutionPolicy Bypass -File tools\build_zig.ps1 -UpdateDist
+# 运行离线单元/安全/生命周期测试
+powershell -ExecutionPolicy Bypass -File tests\run_tests.ps1
+# 生成发布元数据与确定性发布包（先 -UpdateMetadata，提交 release.json 后再打包）
+powershell -ExecutionPolicy Bypass -File tools\make_release.ps1 -UpdateMetadata
+powershell -ExecutionPolicy Bypass -File tools\verify_release.ps1
+# 产物：build\w11cat.dll、build\w11cat-watch.exe、build\release\w11cat-1.0.0.zip + SHA256SUMS.txt
 ```
+
+CI 工作流模板见 `ci/github-workflows/ci.yml`（编译检查、PowerShell 语法检查、单元/安全/生命周期测试、哈希记录）与 `ci/github-workflows/release.yml`（未签名发布构建产物，供后续人工签名/发布）。当前上传令牌缺少 GitHub `workflow` 权限，未能直接写入 `.github/workflows/`；在具备 `workflow` 权限的环境把这两个文件复制到 `.github/workflows/` 并提交即可启用 GitHub Actions（模板说明见 `ci/github-workflows/README.md`）。
 
 ## 目录结构
 
@@ -129,19 +148,32 @@ powershell -ExecutionPolicy Bypass -File tools\build_zig.ps1 -OutName w11cat
 w11cat/
 ├─ README.md
 ├─ LICENSE                        MIT
-├─ dist/w11cat.dll                预编译成品（注入模块）
-├─ dist/w11cat-watch.exe          预编译成品（无窗口跟随注入器）
-├─ src/w11cat/w11cat.cpp          全部实现
-├─ src/w11cat/watch/w11cat_watch.cpp   无窗口注入器源码
-├─ tools/                         install / uninstall / build / watch / inject / 截图与键鼠脚本
+├─ dist/                          预编译成品 + SHA256SUMS.txt
+├─ release/release.json           发布元数据（版本、提交、工具链、哈希、签名状态）
+├─ src/w11cat/
+│  ├─ w11cat.cpp                  核心 UI / Hook / 状态机
+│  ├─ core/log.cpp                日志
+│  ├─ model/json.*                有界 JSON 解析/转义
+│  ├─ platform/file_utils.*       路径校验/安全原子文件读写
+│  ├─ storage/config_store.*      配置模型/校验加载/序列化
+│  ├─ ui/image_loader.*           图标解码（资源限制+缓存上限）
+│  ├─ image_limits.h             图像输入限制（可单测）
+│  ├─ rva_table.h                 集中管理 RVA + 机器码签名
+│  └─ watch/                      watcher 源码（SHA-256 内嵌哈希、最小权限、安全线程生命周期）
+├─ tools/                         install / uninstall / build / watch / inject / verify / security-common 等
+├─ tests/                         单元测试、安全测试、watcher/生命周期测试
 ├─ third_party/minhook/           MinHook（BSD-2-Clause）
-└─ docs/                          research-log.md（逆向记录）、final-report.md、images/
+├─ ci/github-workflows/           GitHub Actions 模板（需 workflow 权限复制到 .github/workflows）
+└─ docs/                          research-log.md、final-report.md、security-audit-report.md、images/
 ```
 
-## 已知限制
+## 已知限制与未完成项
 
+- 当前二进制未做 Authenticode 正式签名（无受信任代码签名证书）；签名策略/发布者校验框架已具备，配置证书后需开启 `release.json` 的 `signature.required` 并重签发布。
+- 应用身份目前仍以显示名为主键（同名应用冲突限制）；AUMID/PFN 稳定身份因 `StartMenu.dll` 未暴露可验证的公开读取方式，评估后未强行修改内部布局（详见安全审计报告 P2-3）。
+- 核心 Hook/UI 业务仍在 `src/w11cat/w11cat.cpp` 单文件内；独立基础设施（日志/JSON/路径/配置存储/图标解码）已拆分，完整拆分待后续持续重构。
 - 拖拽跨分类未实现，请用右键「移动到」。
-- 仅实测 `StartMenu.dll 2610.22004.400.0`；应用按显示名匹配，同名应用可能冲突。
+- 仅实测 `StartMenu.dll 2610.22004.400.0`（Windows 11 26H2 Build 26300）；其它版本按设计安全降级为原生界面。
 - 未验证：多显示器/缩放、非中文系统、Windhawk 打包（方案见 `docs/final-report.md`）。
 
 ## 许可与免责

@@ -1,0 +1,2 @@
+a746f0899d520b74abff14a3e55cee0cb81b14e0154f148e9dffbc9511afae4c *w11cat.dll
+dd265ba69162bab787ff75768f9d9063f77c4eebf63e092c9bef1b540b3e7b7f *w11cat-watch.exe

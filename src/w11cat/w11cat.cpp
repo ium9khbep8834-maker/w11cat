@@ -8,6 +8,7 @@
 #define INITGUID
 #include <windows.h>
 #include <winstring.h>
+#include <tlhelp32.h>
 #if defined(__MINGW32__)
 // zig/mingw-w64 头未提供 shobjidl_core.h 的 IInitializeWithWindow，按 ABI 声明（同一 IID）
 #include <unknwn.h>
@@ -26,6 +27,7 @@ __CRT_UUID_DECL(IInitializeWithWindow, 0x3E68D4BD, 0x7135, 0x4D10, 0x80, 0x18, 0
 #include <stdlib.h>
 #include <algorithm>
 #include <atomic>
+#include <cwctype>
 #include <functional>
 #include <map>
 #include <memory>
@@ -54,6 +56,8 @@ __CRT_UUID_DECL(IInitializeWithWindow, 0x3E68D4BD, 0x7135, 0x4D10, 0x80, 0x18, 0
 #include <winrt/Windows.Security.Cryptography.h>
 
 #include "MinHook.h"
+#include "image_limits.h"
+#include "rva_table.h"
 
 using namespace winrt;
 namespace wf = winrt::Windows::Foundation;
@@ -71,369 +75,26 @@ namespace wgi = winrt::Windows::Graphics::Imaging;
 namespace wsp = winrt::Windows::Storage::Pickers;
 namespace wst = winrt::Windows::Storage;
 
-// ============================================================ 日志
-static CRITICAL_SECTION g_logLock;
-static FILE* g_log = nullptr;
-static std::wstring g_logPath;
+#include "core/log.h"
+#include "platform/file_utils.h"
+#include "model/json.h"
+#include "storage/config_store.h"
+#include "ui/image_loader.h"
 
-static void LogWriteUtf8(const wchar_t* text, size_t len) {
-    if (!g_log || !text || len == 0) return;
-    int need = WideCharToMultiByte(CP_UTF8, 0, text, (int)len, nullptr, 0, nullptr, nullptr);
-    if (need <= 0) return;
-    std::string buf(need, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text, (int)len, buf.data(), need, nullptr, nullptr);
-    fwrite(buf.data(), 1, buf.size(), g_log);
-}
-static void Log(const wchar_t* fmt, ...) {
-    if (!g_log) return;
-    EnterCriticalSection(&g_logLock);
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    wchar_t prefix[64];
-    swprintf(prefix, 64, L"[%02d:%02d:%02d.%03d] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-    LogWriteUtf8(prefix, wcslen(prefix));
-    wchar_t msg[4096];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vswprintf(msg, 4096, fmt, ap);
-    va_end(ap);
-    if (n > 0) LogWriteUtf8(msg, (size_t)n < 4096 ? (size_t)n : 4095);
-    fputc('\n', g_log);
-    fflush(g_log);
-    LeaveCriticalSection(&g_logLock);
+// Rate-limited log for recoverable unknown exceptions (never fail silently,
+// but avoid flooding the log from per-frame visual-tree parsing).
+static void LogUnknownException(int line) {
+    static std::atomic<uint64_t> lastLogMs{0};
+    static std::atomic<uint32_t> suppressed{0};
+    uint64_t now = GetTickCount64();
+    uint64_t prev = lastLogMs.load(std::memory_order_relaxed);
+    if (now - prev > 5000 && lastLogMs.compare_exchange_strong(prev, now)) {
+        Log(L"[warn] recoverable unknown exception caught at line %d (suppressed=%u)", line, (unsigned)suppressed.exchange(0));
+    } else {
+        suppressed.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
-// ============================================================ 字符串 / 文件工具
-static std::string W2U8(std::wstring const& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return {};
-    std::string s((size_t)n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), s.data(), n, nullptr, nullptr);
-    return s;
-}
-static std::wstring U82W(std::string const& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring w((size_t)n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), w.data(), n);
-    return w;
-}
-static void TrimW(std::wstring& s) {
-    size_t a = 0, b = s.size();
-    while (a < b && (s[a] == L' ' || s[a] == L'\t' || s[a] == L'\r' || s[a] == L'\n' || s[a] == 0x3000)) a++;
-    while (b > a && (s[b - 1] == L' ' || s[b - 1] == L'\t' || s[b - 1] == L'\r' || s[b - 1] == L'\n' || s[b - 1] == 0x3000)) b--;
-    s = s.substr(a, b - a);
-}
-static bool FileExistsW(std::wstring const& path) {
-    DWORD a = GetFileAttributesW(path.c_str());
-    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
-}
-static bool WriteFileUtf8(std::wstring const& path, std::string const& data) {
-    std::wstring tmp = path + L".tmp";
-    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    DWORD wr = 0;
-    BOOL ok = WriteFile(h, data.data(), (DWORD)data.size(), &wr, nullptr);
-    FlushFileBuffers(h);
-    CloseHandle(h);
-    if (!ok || wr != data.size()) { DeleteFileW(tmp.c_str()); return false; }
-    return MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
-}
-static bool ReadFileUtf8(std::wstring const& path, std::string& out) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER sz{};
-    if (!GetFileSizeEx(h, &sz) || sz.QuadPart > 8 * 1024 * 1024) { CloseHandle(h); return false; }
-    out.resize((size_t)sz.QuadPart);
-    DWORD rd = 0;
-    BOOL ok = out.empty() ? TRUE : ReadFile(h, out.data(), (DWORD)out.size(), &rd, nullptr);
-    CloseHandle(h);
-    if (!ok) return false;
-    out.resize(rd);
-    return true;
-}
-
-// ============================================================ 极简 JSON
-struct JVal {
-    enum class T { Null, Bool, Num, Str, Arr, Obj };
-    T t = T::Null;
-    bool b = false;
-    double n = 0;
-    std::string s;
-    std::vector<JVal> a;
-    std::vector<std::pair<std::string, JVal>> o;
-    JVal const* get(char const* k) const {
-        if (t != T::Obj) return nullptr;
-        for (auto const& kv : o) if (kv.first == k) return &kv.second;
-        return nullptr;
-    }
-    std::string str(char const* k) const {
-        auto v = get(k);
-        return (v && v->t == T::Str) ? v->s : std::string();
-    }
-};
-static void JSkipWs(std::string const& s, size_t& i) {
-    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
-}
-static bool JParseString(std::string const& s, size_t& i, std::string& out) {
-    if (i >= s.size() || s[i] != '"') return false;
-    i++;
-    out.clear();
-    while (i < s.size()) {
-        char c = s[i++];
-        if (c == '"') return true;
-        if (c == '\\') {
-            if (i >= s.size()) return false;
-            char e = s[i++];
-            switch (e) {
-                case '"': out.push_back('"'); break;
-                case '\\': out.push_back('\\'); break;
-                case '/': out.push_back('/'); break;
-                case 'b': out.push_back('\b'); break;
-                case 'f': out.push_back('\f'); break;
-                case 'n': out.push_back('\n'); break;
-                case 'r': out.push_back('\r'); break;
-                case 't': out.push_back('\t'); break;
-                case 'u': {
-                    if (i + 4 > s.size()) return false;
-                    unsigned cp = 0;
-                    for (int k = 0; k < 4; k++) {
-                        char h = s[i++];
-                        cp <<= 4;
-                        if (h >= '0' && h <= '9') cp |= (unsigned)(h - '0');
-                        else if (h >= 'a' && h <= 'f') cp |= (unsigned)(h - 'a' + 10);
-                        else if (h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10);
-                        else return false;
-                    }
-                    if (cp >= 0xD800 && cp <= 0xDBFF && i + 6 <= s.size() && s[i] == '\\' && s[i + 1] == 'u') {
-                        unsigned lo = 0;
-                        size_t j = i + 2;
-                        bool ok = true;
-                        for (int k = 0; k < 4; k++) {
-                            char h = s[j++];
-                            lo <<= 4;
-                            if (h >= '0' && h <= '9') lo |= (unsigned)(h - '0');
-                            else if (h >= 'a' && h <= 'f') lo |= (unsigned)(h - 'a' + 10);
-                            else if (h >= 'A' && h <= 'F') lo |= (unsigned)(h - 'A' + 10);
-                            else { ok = false; break; }
-                        }
-                        if (ok && lo >= 0xDC00 && lo <= 0xDFFF) {
-                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                            i = j;
-                        }
-                    }
-                    if (cp < 0x80) out.push_back((char)cp);
-                    else if (cp < 0x800) {
-                        out.push_back((char)(0xC0 | (cp >> 6)));
-                        out.push_back((char)(0x80 | (cp & 0x3F)));
-                    } else if (cp < 0x10000) {
-                        out.push_back((char)(0xE0 | (cp >> 12)));
-                        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-                        out.push_back((char)(0x80 | (cp & 0x3F)));
-                    } else {
-                        out.push_back((char)(0xF0 | (cp >> 18)));
-                        out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
-                        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-                        out.push_back((char)(0x80 | (cp & 0x3F)));
-                    }
-                    break;
-                }
-                default: return false;
-            }
-        } else {
-            out.push_back(c);
-        }
-    }
-    return false;
-}
-static bool JParseValue(std::string const& s, size_t& i, JVal& out, int depth = 0) {
-    if (depth > 32) return false;
-    JSkipWs(s, i);
-    if (i >= s.size()) return false;
-    char c = s[i];
-    if (c == '{') {
-        out.t = JVal::T::Obj;
-        i++;
-        JSkipWs(s, i);
-        if (i < s.size() && s[i] == '}') { i++; return true; }
-        while (i < s.size()) {
-            JSkipWs(s, i);
-            std::string k;
-            if (!JParseString(s, i, k)) return false;
-            JSkipWs(s, i);
-            if (i >= s.size() || s[i] != ':') return false;
-            i++;
-            JVal v;
-            if (!JParseValue(s, i, v, depth + 1)) return false;
-            out.o.emplace_back(std::move(k), std::move(v));
-            JSkipWs(s, i);
-            if (i < s.size() && s[i] == ',') { i++; continue; }
-            if (i < s.size() && s[i] == '}') { i++; return true; }
-            return false;
-        }
-        return false;
-    }
-    if (c == '[') {
-        out.t = JVal::T::Arr;
-        i++;
-        JSkipWs(s, i);
-        if (i < s.size() && s[i] == ']') { i++; return true; }
-        while (i < s.size()) {
-            JVal v;
-            if (!JParseValue(s, i, v, depth + 1)) return false;
-            out.a.push_back(std::move(v));
-            JSkipWs(s, i);
-            if (i < s.size() && s[i] == ',') { i++; continue; }
-            if (i < s.size() && s[i] == ']') { i++; return true; }
-            return false;
-        }
-        return false;
-    }
-    if (c == '"') { out.t = JVal::T::Str; return JParseString(s, i, out.s); }
-    if (s.compare(i, 4, "true") == 0) { out.t = JVal::T::Bool; out.b = true; i += 4; return true; }
-    if (s.compare(i, 5, "false") == 0) { out.t = JVal::T::Bool; out.b = false; i += 5; return true; }
-    if (s.compare(i, 4, "null") == 0) { out.t = JVal::T::Null; i += 4; return true; }
-    {
-        std::string num = s.substr(i, 64);
-        char* end = nullptr;
-        double d = strtod(num.c_str(), &end);
-        if (end == num.c_str()) return false;
-        out.t = JVal::T::Num;
-        out.n = d;
-        i += (size_t)(end - num.c_str());
-        return true;
-    }
-}
-static std::string JEsc(std::string const& in) {
-    std::string out;
-    out.reserve(in.size() + 8);
-    for (unsigned char c : in) {
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20) { char buf[8]; sprintf_s(buf, "\\u%04x", (unsigned)c); out += buf; }
-                else out.push_back((char)c);
-        }
-    }
-    return out;
-}
-
-// ============================================================ 配置模型
-struct CustomCategory {
-    std::wstring id;
-    std::wstring name;
-    std::vector<std::wstring> apps;
-};
-struct Config {
-    std::vector<CustomCategory> customs;
-    std::map<std::wstring, std::wstring> renames;                        // catKey -> new display name
-    std::map<std::wstring, std::pair<std::wstring, std::wstring>> icons; // catKey -> {path, glyph}
-    std::map<std::wstring, std::wstring> appDest;                        // appName -> catKey | "none"
-};
-static std::recursive_mutex g_cfgMu;
-static Config g_cfg;
-static std::wstring g_cfgPath;
-
-static std::wstring KeyForCat(int catId) { return L"cat:" + std::to_wstring(catId); }
-static std::wstring CustomKey(std::wstring const& id) { return L"custom:" + id; }
-static bool IsCustomKey(std::wstring const& key) { return key.rfind(L"custom:", 0) == 0; }
-static int CatIdFromKey(std::wstring const& key) {
-    if (key.rfind(L"cat:", 0) != 0) return -1;
-    return _wtoi(key.c_str() + 4);
-}
-static CustomCategory* FindCustomByKey(std::wstring const& key) {
-    if (!IsCustomKey(key)) return nullptr;
-    std::wstring id = key.substr(7);
-    for (auto& c : g_cfg.customs) if (c.id == id) return &c;
-    return nullptr;
-}
-
-static void LoadConfigLocked() {
-    g_cfg = Config{};
-    std::string raw;
-    if (!ReadFileUtf8(g_cfgPath, raw)) return;
-    size_t i = 0;
-    JVal root;
-    if (!JParseValue(raw, i, root) || root.t != JVal::T::Obj) return;
-    if (auto const* cs = root.get("customs"); cs && cs->t == JVal::T::Arr) {
-        for (auto const& e : cs->a) {
-            if (e.t != JVal::T::Obj) continue;
-            CustomCategory c;
-            c.id = U82W(e.str("id"));
-            c.name = U82W(e.str("name"));
-            if (auto const* apps = e.get("apps"); apps && apps->t == JVal::T::Arr) {
-                for (auto const& a : apps->a) if (a.t == JVal::T::Str) c.apps.push_back(U82W(a.s));
-            }
-            if (!c.id.empty() && !c.name.empty()) g_cfg.customs.push_back(std::move(c));
-        }
-    }
-    if (auto const* rn = root.get("renames"); rn && rn->t == JVal::T::Obj) {
-        for (auto const& kv : rn->o) if (kv.second.t == JVal::T::Str && !kv.second.s.empty()) g_cfg.renames[U82W(kv.first)] = U82W(kv.second.s);
-    }
-    if (auto const* ic = root.get("icons"); ic && ic->t == JVal::T::Obj) {
-        for (auto const& kv : ic->o) {
-            if (kv.second.t != JVal::T::Obj) continue;
-            std::wstring p = U82W(kv.second.str("path"));
-            std::wstring g = U82W(kv.second.str("glyph"));
-            if (!p.empty() || !g.empty()) g_cfg.icons[U82W(kv.first)] = {p, g};
-        }
-    }
-    if (auto const* ad = root.get("appDest"); ad && ad->t == JVal::T::Obj) {
-        for (auto const& kv : ad->o) if (kv.second.t == JVal::T::Str && !kv.second.s.empty()) g_cfg.appDest[U82W(kv.first)] = U82W(kv.second.s);
-    }
-}
-static std::string SerializeConfigLocked() {
-    std::string j = "{\n  \"version\": 1,\n  \"customs\": [";
-    for (size_t i = 0; i < g_cfg.customs.size(); i++) {
-        auto const& c = g_cfg.customs[i];
-        if (i) j += ",";
-        j += "\n    {\"id\": \"" + JEsc(W2U8(c.id)) + "\", \"name\": \"" + JEsc(W2U8(c.name)) + "\", \"apps\": [";
-        for (size_t k = 0; k < c.apps.size(); k++) {
-            if (k) j += ", ";
-            j += "\"" + JEsc(W2U8(c.apps[k])) + "\"";
-        }
-        j += "]}";
-    }
-    j += g_cfg.customs.empty() ? "],\n" : "\n  ],\n";
-    j += "  \"renames\": {";
-    {
-        bool first = true;
-        for (auto const& kv : g_cfg.renames) {
-            if (!first) j += ",";
-            first = false;
-            j += "\n    \"" + JEsc(W2U8(kv.first)) + "\": \"" + JEsc(W2U8(kv.second)) + "\"";
-        }
-        j += first ? "},\n" : "\n  },\n";
-    }
-    j += "  \"icons\": {";
-    {
-        bool first = true;
-        for (auto const& kv : g_cfg.icons) {
-            if (!first) j += ",";
-            first = false;
-            j += "\n    \"" + JEsc(W2U8(kv.first)) + "\": {\"path\": \"" + JEsc(W2U8(kv.second.first)) + "\", \"glyph\": \"" + JEsc(W2U8(kv.second.second)) + "\"}";
-        }
-        j += first ? "},\n" : "\n  },\n";
-    }
-    j += "  \"appDest\": {";
-    {
-        bool first = true;
-        for (auto const& kv : g_cfg.appDest) {
-            if (!first) j += ",";
-            first = false;
-            j += "\n    \"" + JEsc(W2U8(kv.first)) + "\": \"" + JEsc(W2U8(kv.second)) + "\"";
-        }
-        j += first ? "}\n" : "\n  }\n";
-    }
-    j += "}\n";
-    return j;
-}
 static std::atomic<bool> g_dirty{false};
 static void SaveConfigLocked() {
     std::string data = SerializeConfigLocked();
@@ -441,27 +102,78 @@ static void SaveConfigLocked() {
     g_dirty.store(true); // 配置变更：下一 tick 立即重放 ApplyPass + VisualPass
 }
 
-// ============================================================ 运行时地址（已验证 RVA，来自 StartMenu.dll 2610.22004.400.0）
-#define RVA_GET_DISPLAYNAME      0x054460
-#define RVA_GET_ZOOMED_NAME      0x0F9570
-#define RVA_CC_ON_CTX            0x11DDC0
-#define RVA_FRAME_ON_CTX         0x18FF24
-#define RVA_ALLAPPS_ON_CTX       0x0E4BF0
-#define RVA_UNIVTILE_ON_CTX      0x1F0310
-#define RVA_CREATE_MENU_FLYOUT   0x213560
-#define RVA_SEEALL_TAPPED        0x1213B0
-#define RVA_ON_CATEGORY_OPENED   0x11DC6C
-#define RVA_CC_ON_APPLY_TEMPLATE 0x11D01C
-#define RVA_GET_CATEGORYID       0x0F8EC0
-#define RVA_GET_APPS             0x0F8E00
-#define RVA_CATEGORIZED_GROUPS   0x2D4150
-#define RVA_TILEVM_GET_NAME      0x10D0C0
-#define RVA_SUITEVM_GET_NAME     0x0FCE30
-#define RVA_CREATE_INSTANCE      0x0F0770
-#define RVA_GLOBAL_RESOLVER      0x472658
-#define RVA_GLOBAL_ALLAPPS       0x472628
-
+// ============================================================ 运行时地址（集中定义在 rva_table.h）
+using namespace w11rva;
 static BYTE* g_base = nullptr;
+static DWORD g_startMenuSize = 0;
+static bool g_supportedVersion = false;
+static bool MemReadable(void const* p, size_t n);
+
+static std::wstring GetModuleVersionString(HMODULE hMod) {
+    wchar_t path[1024];
+    if (!hMod || !GetModuleFileNameW(hMod, path, 1024)) return L"";
+    HMODULE ver = LoadLibraryW(L"version.dll");
+    if (!ver) return L"";
+    using FnSize = DWORD(WINAPI*)(LPCWSTR, LPDWORD);
+    using FnInfo = BOOL(WINAPI*)(LPCWSTR, DWORD, DWORD, LPVOID);
+    using FnQuery = BOOL(WINAPI*)(LPCVOID, LPCWSTR, LPVOID*, PUINT);
+    auto fSize = (FnSize)GetProcAddress(ver, "GetFileVersionInfoSizeW");
+    auto fInfo = (FnInfo)GetProcAddress(ver, "GetFileVersionInfoW");
+    auto fQuery = (FnQuery)GetProcAddress(ver, "VerQueryValueW");
+    std::wstring result;
+    if (fSize && fInfo && fQuery) {
+        DWORD dummy = 0;
+        DWORD sz = fSize(path, &dummy);
+        if (sz > 0 && sz < 1024 * 1024) {
+            std::vector<BYTE> buf(sz);
+            if (fInfo(path, 0, sz, buf.data())) {
+                VS_FIXEDFILEINFO* fi = nullptr;
+                UINT len = 0;
+                if (fQuery(buf.data(), L"\\", (LPVOID*)&fi, &len) && fi && len >= sizeof(VS_FIXEDFILEINFO)) {
+                    wchar_t v[64];
+                    swprintf(v, 64, L"%u.%u.%u.%u",
+                        (unsigned)HIWORD(fi->dwFileVersionMS), (unsigned)LOWORD(fi->dwFileVersionMS),
+                        (unsigned)HIWORD(fi->dwFileVersionLS), (unsigned)LOWORD(fi->dwFileVersionLS));
+                    result = v;
+                }
+            }
+        }
+    }
+    FreeLibrary(ver);
+    return result;
+}
+
+static void ProbeStartMenuModuleInfo() {
+    g_supportedVersion = false;
+    g_startMenuSize = 0;
+    if (!g_base) return;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
+    if (snap != INVALID_HANDLE_VALUE) {
+        MODULEENTRY32W me{};
+        me.dwSize = sizeof(me);
+        if (Module32FirstW(snap, &me)) {
+            do {
+                if (_wcsicmp(me.szModule, L"StartMenu.dll") == 0) {
+                    g_startMenuSize = me.modBaseSize;
+                    break;
+                }
+            } while (Module32NextW(snap, &me));
+        }
+        CloseHandle(snap);
+    }
+    std::wstring ver = GetModuleVersionString((HMODULE)g_base);
+    g_supportedVersion = (ver.size() > 0 && ver == w11rva::kSupportedStartMenuVersion && g_startMenuSize > 0);
+    Log(L"[init] StartMenu.dll version=%ls expected=%ls base=%p size=0x%X supported=%d",
+        ver.empty() ? L"unknown" : ver.c_str(), w11rva::kSupportedStartMenuVersion, g_base, (unsigned)g_startMenuSize, g_supportedVersion ? 1 : 0);
+}
+
+static void* ReadGlobalPtr(DWORD rva) {
+    if (!g_base || !g_supportedVersion) return nullptr;
+    if (g_startMenuSize && rva + sizeof(void*) > g_startMenuSize) return nullptr;
+    void* addr = g_base + rva;
+    if (!MemReadable(addr, sizeof(void*))) return nullptr;
+    return *(void**)addr;
+}
 
 using GetDisplayNameFn = int32_t(__stdcall*)(void* self, void** out);
 using GetObjFn = int32_t(__stdcall*)(void* self, void** out);
@@ -493,7 +205,9 @@ using OnCategoryOpenedFn = void(__cdecl*)(void* self);
 static OnCategoryOpenedFn g_onCategoryOpened = nullptr;
 
 static bool SigCheck(DWORD rva, BYTE const* sig, size_t len) {
-    if (!g_base) return false;
+    if (!g_base || !sig || len == 0) return false;
+    if (g_startMenuSize && (rva > g_startMenuSize || len > g_startMenuSize - rva)) return false;
+    if (!MemReadable(g_base + rva, len)) return false;
     return memcmp(g_base + rva, sig, len) == 0;
 }
 
@@ -504,6 +218,7 @@ static bool g_menuVisible = true;
 static UINT g_runMsg = 0;
 static std::function<void()> g_uiTask;
 static std::mutex g_taskMu;
+static std::mutex g_uiSeq;   // 串行化 UI 任务投递（worker 与卸载流程不能互相覆盖 g_uiTask）
 
 // UI 线程数据（由 g_cfgMu 保护）
 static std::map<void*, std::wstring> g_customPtrToKey;     // group abi -> custom key
@@ -526,8 +241,32 @@ static wuxc::ContentDialog g_currentDialog{nullptr};
 static bool g_dialogHiding = false;
 static std::atomic<bool> g_pickerBusy{false};    // 文件选择器打开中，失焦不算菜单收起
 static wf::IAsyncOperation<wst::StorageFile> g_pendingPickOp{nullptr};
-static std::map<std::wstring, wuxmi::SoftwareBitmapSource> g_imgCache;
 static std::wstring g_lastSummary;
+
+// ============================================================ DLL 生命周期状态机
+enum class DllState : int { Unloaded = 0, Initializing = 1, Running = 2, Uninstalling = 3 };
+static std::atomic<int> g_state{ (int)DllState::Unloaded };
+static std::atomic<int> g_hookActive{ 0 };
+static HANDLE g_stopEvent = nullptr;
+static std::atomic<HANDLE> g_workerThread{ nullptr };
+static std::mutex g_lifeMu;
+static bool g_mhInitialized = false;
+static bool g_windowEventsInstalled = false;
+
+// 每个 Hook 入口都必须在最前面创建 HookCallScope：
+//  - 先递增 g_hookActive，再检查状态，保证卸载等待期间不会有未计数的回调在跑；
+//  - 状态不是 Running 时直接转发原始实现（trampoline 在 MH_Uninitialize 之前不会被释放）；
+//  - 析构时递减 g_hookActive（覆盖原始调用返回后）。
+struct HookCallScope {
+    bool running = false;
+    HookCallScope() {
+        g_hookActive.fetch_add(1, std::memory_order_acq_rel);
+        running = (g_state.load(std::memory_order_acquire) == (int)DllState::Running);
+    }
+    ~HookCallScope() { g_hookActive.fetch_sub(1, std::memory_order_acq_rel); }
+    HookCallScope(HookCallScope const&) = delete;
+    HookCallScope& operator=(HookCallScope const&) = delete;
+};
 
 // ============================================================ WinRT 辅助
 template <typename T>
@@ -536,7 +275,7 @@ static T Borrow(void* abi) {
     if (abi) {
         wf::IInspectable insp{nullptr};
         winrt::copy_from_abi(insp, abi);
-        try { obj = insp.try_as<T>(); } catch (...) {}
+        try { obj = insp.try_as<T>(); } catch (...) { LogUnknownException(__LINE__); }
     }
     return obj;
 }
@@ -614,6 +353,10 @@ static std::wstring GroupKeyOf(void* self) {
     return L"";
 }
 static int32_t __stdcall GetDisplayName_Hook(void* self, void** out) {
+    HookCallScope scope;
+    if (!scope.running || !g_getDisplayNameOrig) {
+        return g_getDisplayNameOrig ? g_getDisplayNameOrig(self, out) : (int32_t)0x80004005;
+    }
     int32_t hr = g_getDisplayNameOrig(self, out);
     try {
         if (hr == 0 && out && *out) {
@@ -638,10 +381,18 @@ static int32_t __stdcall GetDisplayName_Hook(void* self, void** out) {
                 }
             }
         }
-    } catch (...) {}
+    } catch (hresult_error const& e) {
+        Log(L"[hook] get_DisplayName override failed 0x%08X", (unsigned)e.code().value);
+    } catch (...) {
+        Log(L"[hook] get_DisplayName override failed (unknown exception)");
+    }
     return hr;
 }
 static int32_t __stdcall GetZoomedName_Hook(void* self, void** out) {
+    HookCallScope scope;
+    if (!scope.running || !g_getZoomedNameOrig) {
+        return g_getZoomedNameOrig ? g_getZoomedNameOrig(self, out) : (int32_t)0x80004005;
+    }
     int32_t hr = g_getZoomedNameOrig(self, out);
     try {
         if (hr == 0 && out && *out) {
@@ -666,7 +417,11 @@ static int32_t __stdcall GetZoomedName_Hook(void* self, void** out) {
                 }
             }
         }
-    } catch (...) {}
+    } catch (hresult_error const& e) {
+        Log(L"[hook] get_ZoomedOutDisplayName override failed 0x%08X", (unsigned)e.code().value);
+    } catch (...) {
+        Log(L"[hook] get_ZoomedOutDisplayName override failed (unknown exception)");
+    }
     return hr;
 }
 
@@ -768,7 +523,7 @@ static void SetGroupApps(void* groupAbi, std::vector<std::wstring> const& desire
 }
 static wf::IInspectable CreateGroup(std::wstring const& name, std::vector<std::wstring> const& appNames) {
     if (!g_createInst || !g_createSelf || !g_getApps) return nullptr;
-    void* resolver = *(void**)(g_base + RVA_GLOBAL_RESOLVER);
+    void* resolver = ReadGlobalPtr(RVA_GLOBAL_RESOLVER);
     if (!resolver) return nullptr;
     HSTRING hname = nullptr;
     if (FAILED(WindowsCreateString(name.c_str(), (UINT32)name.size(), &hname))) return nullptr;
@@ -798,20 +553,20 @@ static wf::IInspectable CreateGroup(std::wstring const& name, std::vector<std::w
 static bool VectorContainsAbi(wfc::IVector<wf::IInspectable> const& vec, void* abi) {
     uint32_t n = vec.Size();
     for (uint32_t i = 0; i < n; i++) {
-        try { if (winrt::get_abi(vec.GetAt(i)) == abi) return true; } catch (...) {}
+        try { if (winrt::get_abi(vec.GetAt(i)) == abi) return true; } catch (...) { LogUnknownException(__LINE__); }
     }
     return false;
 }
 static void RemoveFromVector(wfc::IVector<wf::IInspectable> const& vec, void* abi) {
     for (uint32_t i = vec.Size(); i > 0; i--) {
-        try { if (winrt::get_abi(vec.GetAt(i - 1)) == abi) vec.RemoveAt(i - 1); } catch (...) {}
+        try { if (winrt::get_abi(vec.GetAt(i - 1)) == abi) vec.RemoveAt(i - 1); } catch (...) { LogUnknownException(__LINE__); }
     }
 }
 
 static void ApplyPass() {
     std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
     if (!g_base || !g_getCatGroups || !g_getCategoryId || !g_getApps) return;
-    void* allApps = *(void**)(g_base + RVA_GLOBAL_ALLAPPS);
+    void* allApps = ReadGlobalPtr(RVA_GLOBAL_ALLAPPS);
     if (!allApps) return;
     g_lastApplyMs.store(GetTickCount64());
     void* vecRaw = nullptr;
@@ -974,68 +729,6 @@ static void ApplyPass() {
 }
 
 // ============================================================ 视觉层（卡片标签 / 自定义图标徽标）
-static std::wstring FileSig(std::wstring const& path) {
-    WIN32_FILE_ATTRIBUTE_DATA fad{};
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return L"0";
-    return std::to_wstring(fad.ftLastWriteTime.dwLowDateTime) + L":" + std::to_wstring(fad.nFileSizeLow);
-}
-static bool DecodeImageToSoftwareBitmap(std::wstring const& path, wgi::SoftwareBitmap& out) {
-    using Microsoft::WRL::ComPtr;
-    ComPtr<IWICImagingFactory> factory;
-    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
-    if (FAILED(hr)) return false;
-    ComPtr<IWICBitmapDecoder> decoder;
-    hr = factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &decoder);
-    if (FAILED(hr)) return false;
-    ComPtr<IWICBitmapFrameDecode> frame;
-    hr = decoder->GetFrame(0, &frame);
-    if (FAILED(hr)) return false;
-    UINT w = 0, h = 0;
-    if (FAILED(frame->GetSize(&w, &h)) || w == 0 || h == 0) return false;
-    ComPtr<IWICFormatConverter> conv;
-    hr = factory->CreateFormatConverter(&conv);
-    if (FAILED(hr)) return false;
-    hr = conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
-    if (FAILED(hr)) return false;
-    ComPtr<IWICBitmapSource> src = conv;
-    if (w > 64 || h > 64) {
-        ComPtr<IWICBitmapScaler> scaler;
-        if (SUCCEEDED(factory->CreateBitmapScaler(&scaler)) &&
-            SUCCEEDED(scaler->Initialize(conv.Get(), 64, 64, WICBitmapInterpolationModeFant))) {
-            src = scaler;
-            w = 64;
-            h = 64;
-        }
-    }
-    std::vector<BYTE> pixels((size_t)w * h * 4);
-    hr = src->CopyPixels(nullptr, w * 4, (UINT)pixels.size(), pixels.data());
-    if (FAILED(hr)) return false;
-    try {
-        auto ibuf = winrt::Windows::Security::Cryptography::CryptographicBuffer::CreateFromByteArray(pixels);
-        out = wgi::SoftwareBitmap::CreateCopyFromBuffer(ibuf, wgi::BitmapPixelFormat::Bgra8, (int32_t)w, (int32_t)h, wgi::BitmapAlphaMode::Premultiplied);
-        return out != nullptr;
-    } catch (...) { return false; }
-}
-static wuxmi::SoftwareBitmapSource GetImageSource(std::wstring const& path) {
-    std::wstring key = path + L"|" + FileSig(path);
-    auto it = g_imgCache.find(key);
-    if (it != g_imgCache.end()) return it->second;
-    if (!FileExistsW(path)) return nullptr;
-    wgi::SoftwareBitmap sb{nullptr};
-    if (!DecodeImageToSoftwareBitmap(path, sb)) {
-        Log(L"[icon] decode failed: %ls", path.c_str());
-        return nullptr;
-    }
-    try {
-        wuxmi::SoftwareBitmapSource src;
-        src.SetBitmapAsync(sb);
-        g_imgCache[key] = src;
-        return src;
-    } catch (hresult_error const& e) {
-        Log(L"[icon] SetBitmapAsync failed 0x%08X", (unsigned)e.code().value);
-        return nullptr;
-    }
-}
 static std::wstring CurrentDisplayNameFor(std::wstring const& key) {
     std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
     if (auto* c = FindCustomByKey(key)) return c->name;
@@ -1048,13 +741,13 @@ static std::wstring CurrentDisplayNameFor(std::wstring const& key) {
 }
 static bool UpdateBadge(wux::FrameworkElement badge, std::wstring const& iconPath, std::wstring const& iconGlyph) {
     std::wstring sig;
-    if (!iconPath.empty()) sig = L"p|" + iconPath + L"|" + FileSig(iconPath);
+    if (!iconPath.empty()) sig = L"p|" + iconPath + L"|" + ImageFileSignature(iconPath);
     else if (!iconGlyph.empty()) sig = L"g|" + iconGlyph;
     std::wstring cur;
     try {
         auto t = badge.Tag();
         if (t) { cur = winrt::unbox_value<hstring>(t).c_str(); }
-    } catch (...) {}
+    } catch (...) { LogUnknownException(__LINE__); }
     if (cur == sig) return badge.Visibility() == wux::Visibility::Visible;
     wux::UIElement child{nullptr};
     if (!iconPath.empty()) {
@@ -1081,9 +774,9 @@ static bool UpdateBadge(wux::FrameworkElement badge, std::wstring const& iconPat
         child = fi;
     }
     if (auto border = badge.try_as<wuxc::Border>()) {
-        try { border.Child(child); } catch (...) {}
+        try { border.Child(child); } catch (...) { LogUnknownException(__LINE__); }
     }
-    try { badge.Tag(box_value(hstring(sig))); } catch (...) {}
+    try { badge.Tag(box_value(hstring(sig))); } catch (...) { LogUnknownException(__LINE__); }
     return child != nullptr;
 }
 
@@ -1202,15 +895,15 @@ static void UpdateCard(wux::DependencyObject cardDo) {
         if (iti != g_cfg.icons.end()) { iconPath = iti->second.first; iconGlyph = iti->second.second; }
     }
     if (auto ic = cardDo.try_as<wuxc::ItemsControl>()) {
-        try { SyncCardItems(ic, abi, key); } catch (hresult_error const& e) { Log(L"[card] sync tiles failed 0x%08X", (unsigned)e.code().value); } catch (...) {}
+        try { SyncCardItems(ic, abi, key); } catch (hresult_error const& e) { Log(L"[card] sync tiles failed 0x%08X", (unsigned)e.code().value); } catch (...) { LogUnknownException(__LINE__); }
     }
     // 直接子节点 RootGrid
     wuxc::Grid rootGrid{nullptr};
     int n = 0;
-    try { n = wuxm::VisualTreeHelper::GetChildrenCount(cardDo); } catch (...) {}
+    try { n = wuxm::VisualTreeHelper::GetChildrenCount(cardDo); } catch (...) { LogUnknownException(__LINE__); }
     for (int i = 0; i < n; i++) {
         wux::DependencyObject ch{nullptr};
-        try { ch = wuxm::VisualTreeHelper::GetChild(cardDo, i); } catch (...) {}
+        try { ch = wuxm::VisualTreeHelper::GetChild(cardDo, i); } catch (...) { LogUnknownException(__LINE__); }
         if (!ch) continue;
         auto g = ch.try_as<wuxc::Grid>();
         if (!g) continue;
@@ -1224,9 +917,9 @@ static void UpdateCard(wux::DependencyObject cardDo) {
     {
         std::vector<wux::DependencyObject> stack;
         int rc = 0;
-        try { rc = wuxm::VisualTreeHelper::GetChildrenCount(rootGrid); } catch (...) {}
+        try { rc = wuxm::VisualTreeHelper::GetChildrenCount(rootGrid); } catch (...) { LogUnknownException(__LINE__); }
         for (int i = 0; i < rc; i++) {
-            try { auto ch = wuxm::VisualTreeHelper::GetChild(rootGrid, i); if (ch) stack.push_back(ch); } catch (...) {}
+            try { auto ch = wuxm::VisualTreeHelper::GetChild(rootGrid, i); if (ch) stack.push_back(ch); } catch (...) { LogUnknownException(__LINE__); }
         }
         int visited = 0;
         while (!stack.empty() && visited < 300) {
@@ -1240,18 +933,18 @@ static void UpdateCard(wux::DependencyObject cardDo) {
                 if (nodeFe.Name() == L"W11CatIconBadge") badge = nodeFe;
             }
             int cn = 0;
-            try { cn = wuxm::VisualTreeHelper::GetChildrenCount(node); } catch (...) {}
+            try { cn = wuxm::VisualTreeHelper::GetChildrenCount(node); } catch (...) { LogUnknownException(__LINE__); }
             for (int i = cn - 1; i >= 0; i--) {
-                try { auto ch = wuxm::VisualTreeHelper::GetChild(node, i); if (ch) stack.push_back(ch); } catch (...) {}
+                try { auto ch = wuxm::VisualTreeHelper::GetChild(node, i); if (ch) stack.push_back(ch); } catch (...) { LogUnknownException(__LINE__); }
             }
         }
     }
     if (label && !wantName.empty()) {
-        try { if (label.Text() != wantName) label.Text(wantName); } catch (...) {}
+        try { if (label.Text() != wantName) label.Text(wantName); } catch (...) { LogUnknownException(__LINE__); }
     }
     bool wantBadge = !iconPath.empty() || !iconGlyph.empty();
     if (!wantBadge) {
-        if (badge) { try { badge.Visibility(wux::Visibility::Collapsed); } catch (...) {} }
+        if (badge) { try { badge.Visibility(wux::Visibility::Collapsed); } catch (...) { LogUnknownException(__LINE__); } }
         return;
     }
     if (!badge) {
@@ -1265,13 +958,13 @@ static void UpdateCard(wux::DependencyObject cardDo) {
         b.Margin(wux::Thickness{0, 0, 8, 5});
         b.IsHitTestVisible(false);
         b.Background(wuxm::SolidColorBrush(wui::ColorHelper::FromArgb(0xCC, 0x33, 0x33, 0x33)));
-        try { wuxc::Grid::SetRow(b, 0); wuxc::Grid::SetRowSpan(b, 1); } catch (...) {}
-        try { wuxc::Canvas::SetZIndex(b, 100); } catch (...) {}
+        try { wuxc::Grid::SetRow(b, 0); wuxc::Grid::SetRowSpan(b, 1); } catch (...) { LogUnknownException(__LINE__); }
+        try { wuxc::Canvas::SetZIndex(b, 100); } catch (...) { LogUnknownException(__LINE__); }
         try { rootGrid.Children().Append(b); Log(L"[card] badge appended key=%ls", key.c_str()); } catch (hresult_error const& e) { Log(L"[card] badge append failed 0x%08X", (unsigned)e.code().value); } catch (...) { Log(L"[card] badge append failed (unknown)"); }
         badge = b;
     }
     bool ok = UpdateBadge(badge, iconPath, iconGlyph);
-    try { badge.Visibility(ok ? wux::Visibility::Visible : wux::Visibility::Collapsed); } catch (...) {}
+    try { badge.Visibility(ok ? wux::Visibility::Visible : wux::Visibility::Collapsed); } catch (...) { LogUnknownException(__LINE__); }
 }
 
 static void VisualPass() {
@@ -1288,13 +981,13 @@ static void VisualPass() {
         visited++;
         std::wstring cls = ClassOfObj(node);
         if (cls == L"StartMenu.CategoryControl") {
-            try { UpdateCard(node); } catch (hresult_error const& e) { Log(L"[vis] UpdateCard hresult 0x%08X", (unsigned)e.code().value); } catch (...) {}
+            try { UpdateCard(node); } catch (hresult_error const& e) { Log(L"[vis] UpdateCard hresult 0x%08X", (unsigned)e.code().value); } catch (...) { LogUnknownException(__LINE__); }
             continue; // 不深入卡片内部
         }
         int n = 0;
-        try { n = wuxm::VisualTreeHelper::GetChildrenCount(node); } catch (...) {}
+        try { n = wuxm::VisualTreeHelper::GetChildrenCount(node); } catch (...) { LogUnknownException(__LINE__); }
         for (int i = n - 1; i >= 0; i--) {
-            try { auto ch = wuxm::VisualTreeHelper::GetChild(node, i); if (ch) stack.push_back(ch); } catch (...) {}
+            try { auto ch = wuxm::VisualTreeHelper::GetChild(node, i); if (ch) stack.push_back(ch); } catch (...) { LogUnknownException(__LINE__); }
         }
     }
 }
@@ -1353,9 +1046,15 @@ static void ApplyRename(std::wstring const& key, std::wstring const& newName) {
 }
 static void ApplyIcon(std::wstring const& key, std::wstring const& path, std::wstring const& glyph) {
     std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
-    if (path.empty() && glyph.empty()) g_cfg.icons.erase(key);
-    else g_cfg.icons[key] = {path, glyph};
-    Log(L"[cfg] Icon %ls path='%ls' glyph='%ls'", key.c_str(), path.c_str(), glyph.c_str());
+    std::wstring safePath;
+    if (!path.empty()) {
+        safePath = SafeLocalPath(path, 1024);
+        if (safePath.empty()) Log(L"[cfg] rejected unsafe icon path for key=%ls", key.c_str());
+    }
+    std::wstring g = glyph.size() <= 16 ? glyph : std::wstring();
+    if (safePath.empty() && g.empty()) g_cfg.icons.erase(key);
+    else g_cfg.icons[key] = {safePath, g};
+    Log(L"[cfg] Icon %ls hasPath=%d hasGlyph=%d", key.c_str(), safePath.empty() ? 0 : 1, g.empty() ? 0 : 1);
     SaveConfigLocked();
 }
 static void CreateCustomCategory(std::wstring const& name) {
@@ -1429,6 +1128,11 @@ static void EnsureDialogFgTimer() {
     auto timer = wux::DispatcherTimer();
     timer.Interval(std::chrono::milliseconds(30));
     timer.Tick([](wf::IInspectable const&, wf::IInspectable const&) {
+        if (g_state.load(std::memory_order_acquire) != (int)DllState::Running) {
+            try { if (g_dlgFgTimer) g_dlgFgTimer.Stop(); } catch (hresult_error const& e) { Log(L"[dlg] timer stop hresult 0x%08X", (unsigned)e.code().value); } catch (...) { Log(L"[dlg] timer stop failed (unknown exception)"); }
+            g_dlgFgTimer = nullptr;
+            return;
+        }
         if (!g_pendingDialogOp || !g_currentDialog || g_dialogHiding) return;
         if (g_pickerBusy.load()) return;
         if (!IsStartMenuForeground()) HideCurrentDialog(L"foreground left start menu");
@@ -1443,7 +1147,7 @@ static void HideCurrentDialog(const wchar_t* why) {
     if (g_dialogHiding) return; // 已在隐藏中（多个事件会先后到达）
     g_dialogHiding = true;
     Log(L"[dlg] hiding dialog (%ls)", why);
-    try { g_currentDialog.Hide(); } catch (hresult_error const& e) { Log(L"[dlg] Hide failed 0x%08X", (unsigned)e.code().value); } catch (...) {}
+    try { g_currentDialog.Hide(); } catch (hresult_error const& e) { Log(L"[dlg] Hide failed 0x%08X", (unsigned)e.code().value); } catch (...) { LogUnknownException(__LINE__); }
 }
 static void ShowDialog(wuxc::ContentDialog dlg, std::function<void(wuxc::ContentDialogResult)> onDone) {
     if (g_pendingDialogOp) { Log(L"[dlg] another dialog is open, skip"); return; }
@@ -1453,25 +1157,25 @@ static void ShowDialog(wuxc::ContentDialog dlg, std::function<void(wuxc::Content
         g_currentDialog = dlg;
         g_dialogHiding = false;
         g_smokeApplied = false;
-        try { EnsureDialogFgTimer(); if (g_dlgFgTimer) g_dlgFgTimer.Start(); } catch (...) {}
+        try { EnsureDialogFgTimer(); if (g_dlgFgTimer) g_dlgFgTimer.Start(); } catch (...) { LogUnknownException(__LINE__); }
         // 灰罩弹层若已随 ShowAsync 创建，立刻收缩到开始菜单面板（避免露一下整窗方形的灰罩）；
         // 若还没创建，由 Loaded 回调和 Tick 里继续重试。
-        try { if (ConstrainSmokeLayer()) g_smokeApplied = true; } catch (...) {}
+        try { if (ConstrainSmokeLayer()) g_smokeApplied = true; } catch (...) { LogUnknownException(__LINE__); }
         try {
             dlg.Loaded([](wf::IInspectable const&, wux::RoutedEventArgs const&) {
-                try { if (!g_smokeApplied && ConstrainSmokeLayer()) g_smokeApplied = true; } catch (...) {}
+                try { if (!g_smokeApplied && ConstrainSmokeLayer()) g_smokeApplied = true; } catch (...) { LogUnknownException(__LINE__); }
             });
-        } catch (...) {}
+        } catch (...) { LogUnknownException(__LINE__); }
         op.Completed([dlg, onDone](wf::IAsyncOperation<wuxc::ContentDialogResult> const& o, wf::AsyncStatus const&) {
             wuxc::ContentDialogResult r = wuxc::ContentDialogResult::None;
-            try { r = o.GetResults(); } catch (...) {}
+            try { r = o.GetResults(); } catch (...) { LogUnknownException(__LINE__); }
             g_pendingDialogOp = nullptr;
             if (g_currentDialog == dlg) g_currentDialog = nullptr;
             g_dialogHiding = false;
             g_smokeApplied = false;
-            try { if (g_dlgFgTimer) g_dlgFgTimer.Stop(); } catch (...) {}
+            try { if (g_dlgFgTimer) g_dlgFgTimer.Stop(); } catch (...) { LogUnknownException(__LINE__); }
             Log(L"[dlg] closed result=%d", (int)r);
-            try { onDone(r); } catch (hresult_error const& e) { Log(L"[dlg] onDone hresult 0x%08X", (unsigned)e.code().value); } catch (...) {}
+            try { onDone(r); } catch (hresult_error const& e) { Log(L"[dlg] onDone hresult 0x%08X", (unsigned)e.code().value); } catch (...) { LogUnknownException(__LINE__); }
         });
     } catch (hresult_error const& e) {
         Log(L"[dlg] ShowAsync failed 0x%08X %ls", (unsigned)e.code().value, e.message().c_str());
@@ -1480,8 +1184,8 @@ static void ShowDialog(wuxc::ContentDialog dlg, std::function<void(wuxc::Content
 // 窗口级事件（只装一次）：观察 XAML 窗口激活 / CoreWindow 可见性变化，
 // 用于在开始菜单收起（下沉动画）时把原生 ContentDialog 一起 Hide 掉
 static void InstallWindowEventsOnce() {
-    static bool done = false;
-    if (done) return;
+    if (g_windowEventsInstalled) return;
+    if (g_state.load(std::memory_order_acquire) != (int)DllState::Running) return;
     try {
         auto w = wux::Window::Current();
         if (!w) return;
@@ -1494,7 +1198,7 @@ static void InstallWindowEventsOnce() {
                     HideCurrentDialog(L"window deactivated");
                 }
             });
-        } catch (...) {}
+        } catch (...) { LogUnknownException(__LINE__); }
         try {
             auto cw = w.CoreWindow();
             if (cw) {
@@ -1510,18 +1214,18 @@ static void InstallWindowEventsOnce() {
                     }
                 });
             }
-        } catch (...) {}
+        } catch (...) { LogUnknownException(__LINE__); }
         {
             HWND fg0 = GetForegroundWindow();
             DWORD p0 = 0;
             if (fg0) GetWindowThreadProcessId(fg0, &p0);
             g_menuVisible = (p0 == GetCurrentProcessId());
         }
-        done = true;
+        g_windowEventsInstalled = true;
         Log(L"[win] window events installed");
     } catch (hresult_error const& e) {
         Log(L"[win] install events hresult 0x%08X", (unsigned)e.code().value);
-    } catch (...) {}
+    } catch (...) { LogUnknownException(__LINE__); }
 }
 static wuxc::StackPanel MakePanel() {
     wuxc::StackPanel p;
@@ -1555,10 +1259,10 @@ static void PickImageFile(std::function<void(std::wstring const&)> onPicked) {
         g_pickerBusy = true;
         op.Completed([onPicked](wf::IAsyncOperation<wst::StorageFile> const& o, wf::AsyncStatus const&) {
             std::wstring path;
-            try { auto f = o.GetResults(); if (f) path = f.Path().c_str(); } catch (...) {}
+            try { auto f = o.GetResults(); if (f) path = f.Path().c_str(); } catch (...) { LogUnknownException(__LINE__); }
             g_pendingPickOp = nullptr;
             g_pickerBusy = false;
-            if (!path.empty()) { try { onPicked(path); } catch (...) {} }
+            if (!path.empty()) { try { onPicked(path); } catch (...) { LogUnknownException(__LINE__); } }
         });
     } catch (hresult_error const& e) {
         Log(L"[picker] failed 0x%08X %ls", (unsigned)e.code().value, e.message().c_str());
@@ -1629,7 +1333,7 @@ static void ShowIconDialog(std::wstring key) {
     // 浏览按钮：选择文件后更新 tbPath（共享同一 TextBox 对象）
     btnBrowse.Click([tbPath](wf::IInspectable const&, wux::RoutedEventArgs const&) {
         PickImageFile([tbPath](std::wstring const& path) {
-            try { tbPath.Text(path); } catch (...) {}
+            try { tbPath.Text(path); } catch (...) { LogUnknownException(__LINE__); }
         });
     });
 
@@ -1694,7 +1398,7 @@ static void ShowAddAppsDialog(std::wstring key) {
             std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
             for (auto const& it : items) {
                 bool checked = false;
-                try { auto v = it.second.IsChecked(); checked = v && v.Value(); } catch (...) {}
+                try { auto v = it.second.IsChecked(); checked = v && v.Value(); } catch (...) { LogUnknownException(__LINE__); }
                 if (checked) AddAppToCategory(it.first, key);
             }
         }
@@ -1746,7 +1450,7 @@ static void ShowRemoveAppsDialog(std::wstring key) {
             std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
             for (auto const& it : items) {
                 bool checked = false;
-                try { auto v = it.second.IsChecked(); checked = v && v.Value(); } catch (...) {}
+                try { auto v = it.second.IsChecked(); checked = v && v.Value(); } catch (...) { LogUnknownException(__LINE__); }
                 if (checked) RemoveAppFromCategory(it.first, key);
             }
         }
@@ -1824,7 +1528,7 @@ static wuxc::MenuFlyoutItem MakeMenuItem(std::wstring const& text, std::wstring 
         auto fnCopy = std::make_shared<std::function<void()>>(std::move(fn));
         item.Click([fnCopy, text](wf::IInspectable const&, wux::RoutedEventArgs const&) {
             Log(L"[menu] item clicked: %ls", text.c_str());
-            try { (*fnCopy)(); } catch (hresult_error const& e) { Log(L"[menu] click hresult 0x%08X", (unsigned)e.code().value); } catch (...) {}
+            try { (*fnCopy)(); } catch (hresult_error const& e) { Log(L"[menu] click hresult 0x%08X", (unsigned)e.code().value); } catch (...) { LogUnknownException(__LINE__); }
         });
     }
     return item;
@@ -1907,7 +1611,7 @@ static void RecordCcImpl(std::wstring const& key, void* self, void* cardFeAbi, w
                 void* feAbi = winrt::get_abi(fe);
                 if (feAbi) g_implByInner[feAbi] = self;
             }
-        } catch (...) {}
+        } catch (...) { LogUnknownException(__LINE__); }
     }
     if (isNew) Log(L"[card] impl recorded key=%ls impl=%p inner=%p cardFE=%p src=%ls", key.c_str(), self, inner, cardFeAbi, src);
 }
@@ -1945,7 +1649,7 @@ static void ExpandCategoryByKey(std::wstring const& key) {
         return;
     }
     Log(L"[expand] OnCategoryOpened key=%ls impl=%p", key.c_str(), impl);
-    try { g_onCategoryOpened(impl); } catch (hresult_error const& e) { Log(L"[expand] hresult 0x%08X", (unsigned)e.code().value); } catch (...) {}
+    try { g_onCategoryOpened(impl); } catch (hresult_error const& e) { Log(L"[expand] hresult 0x%08X", (unsigned)e.code().value); } catch (...) { LogUnknownException(__LINE__); }
 }
 
 // 向菜单集合追加「分类管理」相关项（本 DLL 自己的菜单与原生菜单追加的二级菜单共用）
@@ -2015,14 +1719,14 @@ static void ShowMenuAt(wuxc::MenuFlyout const& menu, wux::FrameworkElement const
         try {
             auto ref = wf::PropertyValue::CreatePoint(pt).try_as<wf::IReference<wf::Point>>();
             if (ref) opts.Position(ref);
-        } catch (...) {}
+        } catch (...) { LogUnknownException(__LINE__); }
         opts.Placement(wuxp::FlyoutPlacementMode::BottomEdgeAlignedLeft);
         opts.ShowMode(wuxp::FlyoutShowMode::Standard);
         menu.ShowAt(anchor, opts);
         return;
     } catch (hresult_error const& e) {
         Log(L"[menu] ShowAt(options) failed 0x%08X %ls", (unsigned)e.code().value, e.message().c_str());
-    } catch (...) {}
+    } catch (...) { LogUnknownException(__LINE__); }
     try {
         menu.ShowAt(anchor, pt);
     } catch (hresult_error const& e) {
@@ -2032,7 +1736,7 @@ static void ShowMenuAt(wuxc::MenuFlyout const& menu, wux::FrameworkElement const
 
 static void ShowCardMenu(wux::FrameworkElement anchor, wf::Point const& pt, std::wstring const& key, std::wstring const& appName) {
     wuxc::MenuFlyout menu;
-    try { AppendCategoryActions(menu.Items(), key, appName, true, true); } catch (hresult_error const& e) { Log(L"[menu] build failed 0x%08X", (unsigned)e.code().value); } catch (...) {}
+    try { AppendCategoryActions(menu.Items(), key, appName, true, true); } catch (hresult_error const& e) { Log(L"[menu] build failed 0x%08X", (unsigned)e.code().value); } catch (...) { LogUnknownException(__LINE__); }
     g_activeMenu = menu;
     ShowMenuAt(menu, anchor, pt);
 }
@@ -2045,14 +1749,17 @@ static void PostUi(std::function<void()> fn) {
         auto disp = wux::Window::Current().Dispatcher();
         if (disp) {
             disp.RunAsync(wuc::CoreDispatcherPriority::Normal, wuc::DispatchedHandler([fn]() {
-                try { fn(); } catch (hresult_error const& e) { Log(L"[post] hresult 0x%08X", (unsigned)e.code().value); } catch (...) {}
+                try { fn(); } catch (hresult_error const& e) { Log(L"[post] hresult 0x%08X", (unsigned)e.code().value); } catch (...) { Log(L"[post] task failed (unknown exception)"); }
             }));
             return;
         }
     } catch (hresult_error const& e) {
         Log(L"[post] dispatcher failed 0x%08X", (unsigned)e.code().value);
-    } catch (...) {}
-    try { fn(); } catch (...) {}
+    } catch (...) {
+        Log(L"[post] dispatcher failed (unknown exception)");
+    }
+    // Never execute UI work directly on an unknown thread (avoids cross-thread XAML crashes).
+    Log(L"[post] UI dispatcher unavailable; task dropped");
 }
 
 // 「全部 / 类别」网格空白处（含卡片间隙与标题栏）右键：弹出「新建分类…」
@@ -2184,7 +1891,7 @@ static bool ClassEndsWith(std::wstring const& cls, wchar_t const* suffix) {
 static bool IsInAllAppsArea(wux::DependencyObject start, std::wstring* chain = nullptr) {
     void* firstGroupAbi = nullptr;
     {
-        void* allApps = g_base ? *(void**)(g_base + RVA_GLOBAL_ALLAPPS) : nullptr;
+        void* allApps = ReadGlobalPtr(RVA_GLOBAL_ALLAPPS);
         if (allApps && g_getCatGroups) {
             void* v = nullptr;
             if (g_getCatGroups(allApps, &v) == 0 && v) {
@@ -2220,7 +1927,7 @@ static bool IsInAllAppsArea(wux::DependencyObject start, std::wstring* chain = n
                         }
                     }
                 }
-            } catch (...) {}
+            } catch (...) { LogUnknownException(__LINE__); }
             bool identity = (item0 && firstGroupAbi && item0 == firstGroupAbi);
             bool ok = identity && !inItemContainer;
             Log(L"[ctx] gridview count=%u item0cls=%ls identity=%d inItemContainer=%d -> allapps=%d", count, item0Cls.c_str(), identity ? 1 : 0, inItemContainer ? 1 : 0, ok ? 1 : 0);
@@ -2238,6 +1945,9 @@ using CreateMenuFlyoutFn = void* (__stdcall*)(void*, void*, void*, void*, void*,
 static CreateMenuFlyoutFn g_createMenuFlyoutOrig = nullptr;
 
 static void* __stdcall CreateMenuFlyout_Hook(void* out, void* a2, void* a3, void* a4, void* a5, void* a6, void* a7, void* a8) {
+    HookCallScope scope;
+    if (!g_createMenuFlyoutOrig) return nullptr;
+    if (!scope.running) return g_createMenuFlyoutOrig(out, a2, a3, a4, a5, a6, a7, a8);
     void* ret = g_createMenuFlyoutOrig(out, a2, a3, a4, a5, a6, a7, a8);
     NativeMenuCtx ctx;
     {
@@ -2275,7 +1985,9 @@ static void* __stdcall CreateMenuFlyout_Hook(void* out, void* a2, void* a3, void
             }
         } catch (hresult_error const& e) {
             Log(L"[menu] augment failed 0x%08X %ls", (unsigned)e.code().value, e.message().c_str());
-        } catch (...) {}
+        } catch (...) {
+            Log(L"[menu] augment failed (unknown exception)");
+        }
     }
     return ret;
 }
@@ -2289,7 +2001,7 @@ static void HandleGridCtx(wchar_t const* tag, void* argsPtr) {
         if (a0) {
             wf::IInspectable ai{nullptr};
             winrt::copy_from_abi(ai, a0);
-            try { args = ai.try_as<wuxi::ContextRequestedEventArgs>(); } catch (...) {}
+            try { args = ai.try_as<wuxi::ContextRequestedEventArgs>(); } catch (...) { LogUnknownException(__LINE__); }
         }
         if (args) {
             auto src = args.OriginalSource();
@@ -2307,19 +2019,29 @@ static void HandleGridCtx(wchar_t const* tag, void* argsPtr) {
         }
     } catch (hresult_error const& e) {
         Log(L"[ctx] %ls hook hresult 0x%08X", tag, (unsigned)e.code().value);
-    } catch (...) {}
+    } catch (...) { LogUnknownException(__LINE__); }
 }
 
 // AllAppsControl::OnContextRequested（RVA 0xE4BF0）：展开分类后的磁贴网格右键。
 static void __cdecl AllAppsCtx_Hook(void* self, void* senderPtr, void* argsPtr) {
+    HookCallScope scope;
+    if (!scope.running || !g_allAppsCtxOrig) {
+        if (g_allAppsCtxOrig) g_allAppsCtxOrig(self, senderPtr, argsPtr);
+        return;
+    }
     HandleGridCtx(L"allapps", argsPtr);
-    if (g_allAppsCtxOrig) g_allAppsCtxOrig(self, senderPtr, argsPtr);
+    g_allAppsCtxOrig(self, senderPtr, argsPtr);
 }
 
 // UniversalTileContainer::OnContextRequested（RVA 0x1F0310）：分类展开面板中的磁贴右键。
 static void __cdecl UnivTileCtx_Hook(void* self, void* senderPtr, void* argsPtr) {
+    HookCallScope scope;
+    if (!scope.running || !g_univTileCtxOrig) {
+        if (g_univTileCtxOrig) g_univTileCtxOrig(self, senderPtr, argsPtr);
+        return;
+    }
     HandleGridCtx(L"univtile", argsPtr);
-    if (g_univTileCtxOrig) g_univTileCtxOrig(self, senderPtr, argsPtr);
+    g_univTileCtxOrig(self, senderPtr, argsPtr);
 }
 
 // 从元素（Button 'SeeAllButton' 或其子元素）向上找到 AllAppsGroupViewModel 数据上下文并解析分类 key
@@ -2345,6 +2067,11 @@ static std::wstring ResolveGroupKeyFromElement(void* abiPtr) {
 // 现在改为：点击标签文字直接打开该分类的「重命名分类」对话框，不再展开分类（不调用原函数）。
 // 展开分类仍可用：卡片右键菜单「打开分类」、卡片右下角「更多」堆叠方块（原生）、键盘激活标签（SeeAllButtonClicked 原生保留）。
 static void __cdecl SeeAllTapped_Hook(void* self, void* senderPtr, void* argsPtr) {
+    HookCallScope scope;
+    if (!scope.running) {
+        if (g_seeAllTappedOrig) g_seeAllTappedOrig(self, senderPtr, argsPtr);
+        return;
+    }
     try {
         void* s0 = senderPtr ? *(void**)senderPtr : nullptr;
         std::wstring key = ResolveGroupKeyFromElement(s0);
@@ -2355,7 +2082,7 @@ static void __cdecl SeeAllTapped_Hook(void* self, void* senderPtr, void* argsPtr
                 void* a0 = argsPtr ? *(void**)argsPtr : nullptr;
                 auto args = Borrow<wuxi::TappedRoutedEventArgs>(a0);
                 if (args) args.Handled(true);
-            } catch (hresult_error const& e) { Log(L"[label] handled hr 0x%08X", (unsigned)e.code().value); } catch (...) {}
+            } catch (hresult_error const& e) { Log(L"[label] handled hr 0x%08X", (unsigned)e.code().value); } catch (...) { LogUnknownException(__LINE__); }
             Log(L"[label] tap on category label -> rename dialog key=%ls", key.c_str());
             PostUi([key]() { ShowRenameDialog(key); });
             return;
@@ -2363,7 +2090,7 @@ static void __cdecl SeeAllTapped_Hook(void* self, void* senderPtr, void* argsPtr
         Log(L"[label] tap on category label: key unresolved, fallback to native");
     } catch (hresult_error const& e) {
         Log(L"[label] hook hresult 0x%08X", (unsigned)e.code().value);
-    } catch (...) {}
+    } catch (...) { LogUnknownException(__LINE__); }
     if (g_seeAllTappedOrig) g_seeAllTappedOrig(self, senderPtr, argsPtr);
 }
 
@@ -2371,7 +2098,9 @@ static void __cdecl SeeAllTapped_Hook(void* self, void* senderPtr, void* argsPtr
 // CategoryControl 是 C++/WinRT 可组合类型，实现对象 [this+8] 是其内部 XAML FrameworkElement 对象
 // （原生 OnCategoryOpened 也是读 [this+8] 取 DataContext），借它拿到 AllAppsGroupViewModel 并解析 key。
 static void __cdecl ApplyTpl_Hook(void* self, void* a2, void* a3) {
+    HookCallScope scope;
     if (g_applyTplOrig) g_applyTplOrig(self, a2, a3);
+    if (!scope.running) return;
     try {
         std::wstring k = KeyFromCategoryImpl(self);
         if (!k.empty()) {
@@ -2382,10 +2111,15 @@ static void __cdecl ApplyTpl_Hook(void* self, void* a2, void* a3) {
                 Log(L"[card] impl mapped key=%ls impl=%p (apply)", k.c_str(), self);
             }
         }
-    } catch (...) {}
+    } catch (...) { LogUnknownException(__LINE__); }
 }
 
 static void __cdecl CategoryCtx_Hook(void* self, void* senderPtr, void* argsPtr) {
+    HookCallScope scope;
+    if (!scope.running) {
+        if (g_ccCtxOrig) g_ccCtxOrig(self, senderPtr, argsPtr);
+        return;
+    }
     bool handled = false;
     try {
         void* s0 = senderPtr ? *(void**)senderPtr : nullptr;
@@ -2394,13 +2128,13 @@ static void __cdecl CategoryCtx_Hook(void* self, void* senderPtr, void* argsPtr)
         if (s0) {
             wf::IInspectable insp{nullptr};
             winrt::copy_from_abi(insp, s0);
-            try { sender = insp.try_as<wux::UIElement>(); } catch (...) {}
+            try { sender = insp.try_as<wux::UIElement>(); } catch (...) { LogUnknownException(__LINE__); }
         }
         wuxi::ContextRequestedEventArgs args{nullptr};
         if (a0) {
             wf::IInspectable ai{nullptr};
             winrt::copy_from_abi(ai, a0);
-            try { args = ai.try_as<wuxi::ContextRequestedEventArgs>(); } catch (...) {}
+            try { args = ai.try_as<wuxi::ContextRequestedEventArgs>(); } catch (...) { LogUnknownException(__LINE__); }
         }
         Log(L"[ctx] cc sender=%p class=%ls args=%p", winrt::get_abi(sender), ClassOfObj(sender).c_str(), winrt::get_abi(args));
         if (sender && args) {
@@ -2417,7 +2151,7 @@ static void __cdecl CategoryCtx_Hook(void* self, void* senderPtr, void* argsPtr)
                 } else {
                     args.Handled(true);
                     wf::Point pt{0, 0};
-                    try { args.TryGetPosition(sender, pt); } catch (...) {}
+                    try { args.TryGetPosition(sender, pt); } catch (...) { LogUnknownException(__LINE__); }
                     if (auto fe = sender.try_as<wux::FrameworkElement>()) {
                         handled = true;
                         auto key = hi.key;
@@ -2428,11 +2162,16 @@ static void __cdecl CategoryCtx_Hook(void* self, void* senderPtr, void* argsPtr)
         }
     } catch (hresult_error const& e) {
         Log(L"[ctx] category hook hresult 0x%08X", (unsigned)e.code().value);
-    } catch (...) {}
+    } catch (...) { LogUnknownException(__LINE__); }
     if (!handled && g_ccCtxOrig) g_ccCtxOrig(self, senderPtr, argsPtr);
 }
 
 static void __cdecl FrameCtx_Hook(void* self, void* senderPtr, void* argsPtr) {
+    HookCallScope scope;
+    if (!scope.running) {
+        if (g_frameCtxOrig) g_frameCtxOrig(self, senderPtr, argsPtr);
+        return;
+    }
     bool handled = false;
     Log(L"[ctx] frame hook self=%p senderPtr=%p argsPtr=%p", self, senderPtr, argsPtr);
     try {
@@ -2442,7 +2181,7 @@ static void __cdecl FrameCtx_Hook(void* self, void* senderPtr, void* argsPtr) {
             {
                 wf::IInspectable ai{nullptr};
                 winrt::copy_from_abi(ai, argsAbi);
-                try { args = ai.try_as<wuxi::ContextRequestedEventArgs>(); } catch (...) {}
+                try { args = ai.try_as<wuxi::ContextRequestedEventArgs>(); } catch (...) { LogUnknownException(__LINE__); }
             }
             auto src = args ? args.OriginalSource() : nullptr;
             auto srcDo = src ? src.try_as<wux::DependencyObject>() : nullptr;
@@ -2469,7 +2208,7 @@ static void __cdecl FrameCtx_Hook(void* self, void* senderPtr, void* argsPtr) {
                         }
                         args.Handled(true);
                         wf::Point pt{0, 0};
-                        try { args.TryGetPosition(hi.card, pt); } catch (...) {}
+                        try { args.TryGetPosition(hi.card, pt); } catch (...) { LogUnknownException(__LINE__); }
                         handled = true;
                         auto fe = hi.card;
                         auto key = hi.key;
@@ -2481,7 +2220,7 @@ static void __cdecl FrameCtx_Hook(void* self, void* senderPtr, void* argsPtr) {
                     if (IsInAllAppsArea(srcDo, &chain)) {
                         if (auto fe = src.try_as<wux::FrameworkElement>()) {
                             wf::Point pt{0, 0};
-                            try { args.TryGetPosition(fe, pt); } catch (...) {}
+                            try { args.TryGetPosition(fe, pt); } catch (...) { LogUnknownException(__LINE__); }
                             args.Handled(true);
                             handled = true;
                             Log(L"[ctx] blank-area new-category menu queued chain=%ls", chain.c_str());
@@ -2495,7 +2234,7 @@ static void __cdecl FrameCtx_Hook(void* self, void* senderPtr, void* argsPtr) {
         }
     } catch (hresult_error const& e) {
         Log(L"[ctx] frame hook hresult 0x%08X", (unsigned)e.code().value);
-    } catch (...) {}
+    } catch (...) { LogUnknownException(__LINE__); }
     if (!handled && g_frameCtxOrig) g_frameCtxOrig(self, senderPtr, argsPtr);
 }
 
@@ -2510,13 +2249,14 @@ static LRESULT CALLBACK CallWndProc(int code, WPARAM wp, LPARAM lp) {
                 task = g_uiTask;
             }
             if (task) {
-                try { task(); } catch (hresult_error const& e) { Log(L"[ui] task hresult 0x%08X", (unsigned)e.code().value); } catch (...) {}
+                try { task(); } catch (hresult_error const& e) { Log(L"[ui] task hresult 0x%08X", (unsigned)e.code().value); } catch (...) { LogUnknownException(__LINE__); }
             }
         }
     }
     return CallNextHookEx(nullptr, code, wp, lp);
 }
 static bool RunOnUiThread(HWND core, std::function<void()> task, DWORD timeoutMs) {
+    std::lock_guard<std::mutex> seq(g_uiSeq);
     if (!core || !IsWindow(core)) return false;
     DWORD tid = GetWindowThreadProcessId(core, nullptr);
     if (!tid) return false;
@@ -2602,14 +2342,14 @@ static bool ConstrainSmokeLayer() {
                         wf::Point p = fe.TransformToVisual(nullptr).TransformPoint(wf::Point{0, 0});
                         px = p.X;
                         py = p.Y;
-                        try { if (auto b = node.try_as<wuxc::Border>()) radius = b.CornerRadius().TopLeft; } catch (...) {}
+                        try { if (auto b = node.try_as<wuxc::Border>()) radius = b.CornerRadius().TopLeft; } catch (...) { LogUnknownException(__LINE__); }
                         found = (pw > 100 && ph > 100);
                     }
                 }
-            } catch (...) {}
+            } catch (...) { LogUnknownException(__LINE__); }
             if (found) break;
-            int n = 0; try { n = wuxm::VisualTreeHelper::GetChildrenCount(node); } catch (...) {}
-            for (int i = n - 1; i >= 0; i--) { try { auto ch = wuxm::VisualTreeHelper::GetChild(node, i); if (ch) st.push_back(ch); } catch (...) {} }
+            int n = 0; try { n = wuxm::VisualTreeHelper::GetChildrenCount(node); } catch (...) { LogUnknownException(__LINE__); }
+            for (int i = n - 1; i >= 0; i--) { try { auto ch = wuxm::VisualTreeHelper::GetChild(node, i); if (ch) st.push_back(ch); } catch (...) { LogUnknownException(__LINE__); } }
         }
     }
     if (!found) return false;
@@ -2631,23 +2371,25 @@ static bool ConstrainSmokeLayer() {
             rect.RadiusX(radius);
             rect.RadiusY(radius);
             applied = true;
-        } catch (...) {}
+        } catch (...) { LogUnknownException(__LINE__); }
     }
     if (applied) Log(L"[dlg] smoke constrained to panel pos=(%.0f,%.0f) size=(%.0f,%.0f) r=%.1f", px, py, pw, ph, radius);
     return applied;
 }
 
 static void Tick(int tick) {
+    if (g_state.load(std::memory_order_acquire) != (int)DllState::Running) return;
+    if (!g_supportedVersion) return;
     InstallWindowEventsOnce();
     // 对话框打开：ShowAsync 返回时灰罩弹层可能还没创建好，此后每个 tick 重试一次，成功即停
     if (g_pendingDialogOp && !g_smokeApplied) {
-        try { if (ConstrainSmokeLayer()) g_smokeApplied = true; } catch (...) {}
+        try { if (ConstrainSmokeLayer()) g_smokeApplied = true; } catch (...) { LogUnknownException(__LINE__); }
     }
     // 脏标记驱动：配置变更时立即重放；其余靠读取钩子 + 低频兜底
     bool dirty = g_dirty.load();
     uint64_t now = GetTickCount64();
     if (dirty || (now - g_lastApplyMs.load() > 900)) {
-        try { ApplyPass(); if (dirty) g_dirty.store(false); } catch (hresult_error const& e) { Log(L"[tick] ApplyPass hresult 0x%08X", (unsigned)e.code().value); } catch (...) {}
+        try { ApplyPass(); if (dirty) g_dirty.store(false); } catch (hresult_error const& e) { Log(L"[tick] ApplyPass hresult 0x%08X", (unsigned)e.code().value); } catch (...) { LogUnknownException(__LINE__); }
     }
     // 视觉层：开始菜单可见时每个 tick 都跑（原生约 90s 会就地重建分组，越早纠正闪动窗口越短）；
     // 菜单收起时视觉树无人看，降频到每 2 秒兜底一次，避免后台空转占 CPU。
@@ -2664,7 +2406,7 @@ static void Tick(int tick) {
         HideCurrentDialog(L"menu hidden (corewindow invisible)");
     }
     if (visible || (tick % 8) == 0) {
-        try { VisualPass(); } catch (hresult_error const& e) { Log(L"[tick] VisualPass hresult 0x%08X", (unsigned)e.code().value); } catch (...) {}
+        try { VisualPass(); } catch (hresult_error const& e) { Log(L"[tick] VisualPass hresult 0x%08X", (unsigned)e.code().value); } catch (...) { LogUnknownException(__LINE__); }
     }
     if ((tick % 40) == 0) {
         static int lastVisible = -1;
@@ -2678,38 +2420,27 @@ static void Tick(int tick) {
 
 // ============================================================ 安装 Hook
 static void ResolveFunctions() {
-    struct ThunkCheck { char const* name; DWORD rva; BYTE sig[8]; };
-    static const BYTE sigGetName[8] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B};
-    static const BYTE sigZoomed[8] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B};
-    static const BYTE sigCatId[8] = {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x41, 0x50};
-    static const BYTE sigGetApps[8] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83};
-    static const BYTE sigCatGroups[8] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B};
-    static const BYTE sigTileName[8] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B};
-    static const BYTE sigSuiteName[8] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B};
-    static const BYTE sigCreate[8] = {0x4C, 0x8B, 0xDC, 0x53, 0x48, 0x83, 0xEC, 0x40};
-    static const BYTE sigCcCtx[8] = {0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41};
-    static const BYTE sigFrameCtx[8] = {0x48, 0x89, 0x5C, 0x24, 0x20, 0x55, 0x56, 0x57};
-
-    if (SigCheck(RVA_GET_CATEGORYID, sigCatId, 8)) g_getCategoryId = (GetCatIdFn)(g_base + RVA_GET_CATEGORYID);
-    else Log(L"[hook] signature mismatch: get_CategoryId");
-    if (SigCheck(RVA_GET_APPS, sigGetApps, 8)) g_getApps = (GetObjFn)(g_base + RVA_GET_APPS);
-    else Log(L"[hook] signature mismatch: get_Apps");
-    if (SigCheck(RVA_CATEGORIZED_GROUPS, sigCatGroups, 8)) g_getCatGroups = (GetObjFn)(g_base + RVA_CATEGORIZED_GROUPS);
-    else Log(L"[hook] signature mismatch: CategorizedGroups");
-    if (SigCheck(RVA_TILEVM_GET_NAME, sigTileName, 8)) g_tileGetName = (GetDisplayNameFn)(g_base + RVA_TILEVM_GET_NAME);
-    else Log(L"[hook] signature mismatch: tile get_DisplayName");
-    if (SigCheck(RVA_SUITEVM_GET_NAME, sigSuiteName, 8)) g_suiteGetName = (GetDisplayNameFn)(g_base + RVA_SUITEVM_GET_NAME);
-    else Log(L"[hook] signature mismatch: suite get_DisplayName");
-    if (SigCheck(RVA_GET_DISPLAYNAME, sigGetName, 8)) g_getDisplayNameOrig = (GetDisplayNameFn)(g_base + RVA_GET_DISPLAYNAME);
-    else Log(L"[hook] signature mismatch: group get_DisplayName");
-    if (SigCheck(RVA_GET_ZOOMED_NAME, sigZoomed, 8)) g_getZoomedNameOrig = (GetDisplayNameFn)(g_base + RVA_GET_ZOOMED_NAME);
-    else Log(L"[hook] signature mismatch: group get_ZoomedOutDisplayName");
-    {
-        static const BYTE sigCatOpened[8] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x8B};
-        if (SigCheck(RVA_ON_CATEGORY_OPENED, sigCatOpened, 8)) g_onCategoryOpened = (OnCategoryOpenedFn)(g_base + RVA_ON_CATEGORY_OPENED);
-        else Log(L"[hook] signature mismatch: CategoryControl::OnCategoryOpened");
+    if (!g_supportedVersion) {
+        Log(L"[hook] StartMenu.dll version is not the supported 2610.22004.400.0; skipping internal function resolution");
+        return;
     }
-    if (SigCheck(RVA_CREATE_INSTANCE, sigCreate, 8)) {
+    if (SigCheck(RVA_GET_CATEGORYID, SIG_GET_CATEGORYID, 8)) g_getCategoryId = (GetCatIdFn)(g_base + RVA_GET_CATEGORYID);
+    else Log(L"[hook] signature mismatch: get_CategoryId");
+    if (SigCheck(RVA_GET_APPS, SIG_GET_APPS, 8)) g_getApps = (GetObjFn)(g_base + RVA_GET_APPS);
+    else Log(L"[hook] signature mismatch: get_Apps");
+    if (SigCheck(RVA_CATEGORIZED_GROUPS, SIG_CATEGORIZED_GROUPS, 8)) g_getCatGroups = (GetObjFn)(g_base + RVA_CATEGORIZED_GROUPS);
+    else Log(L"[hook] signature mismatch: CategorizedGroups");
+    if (SigCheck(RVA_TILEVM_GET_NAME, SIG_TILEVM_GET_NAME, 8)) g_tileGetName = (GetDisplayNameFn)(g_base + RVA_TILEVM_GET_NAME);
+    else Log(L"[hook] signature mismatch: tile get_DisplayName");
+    if (SigCheck(RVA_SUITEVM_GET_NAME, SIG_SUITEVM_GET_NAME, 8)) g_suiteGetName = (GetDisplayNameFn)(g_base + RVA_SUITEVM_GET_NAME);
+    else Log(L"[hook] signature mismatch: suite get_DisplayName");
+    if (SigCheck(RVA_GET_DISPLAYNAME, SIG_GET_DISPLAYNAME, 8)) g_getDisplayNameOrig = (GetDisplayNameFn)(g_base + RVA_GET_DISPLAYNAME);
+    else Log(L"[hook] signature mismatch: group get_DisplayName");
+    if (SigCheck(RVA_GET_ZOOMED_NAME, SIG_GET_ZOOMED_NAME, 8)) g_getZoomedNameOrig = (GetDisplayNameFn)(g_base + RVA_GET_ZOOMED_NAME);
+    else Log(L"[hook] signature mismatch: group get_ZoomedOutDisplayName");
+    if (SigCheck(RVA_ON_CATEGORY_OPENED, SIG_ON_CATEGORY_OPENED, 8)) g_onCategoryOpened = (OnCategoryOpenedFn)(g_base + RVA_ON_CATEGORY_OPENED);
+    else Log(L"[hook] signature mismatch: CategoryControl::OnCategoryOpened");
+    if (SigCheck(RVA_CREATE_INSTANCE, SIG_CREATE_INSTANCE, 8)) {
         // 通过 DllGetActivationFactory 获取 IAllAppsGroupViewModelFactory（factory+8）
         HMODULE mod = GetModuleHandleW(L"StartMenu.dll");
         using DgafFn = HRESULT(__stdcall*)(HSTRING, void**);
@@ -2722,15 +2453,25 @@ static void ResolveFunctions() {
                 HRESULT hr = dgaf(cls, &factory);
                 WindowsDeleteString(cls);
                 if (hr == 0 && factory) {
-                    // 校验 factory+8 的 vtable 槽位 6 是否为 CreateInstance RVA
-                    void** vt = *(void***)((BYTE*)factory + 8);
-                    if (vt && (DWORD)((BYTE*)vt[6] - g_base) == RVA_CREATE_INSTANCE) {
+                    void** vt = nullptr;
+                    if (MemReadable((BYTE*)factory + 8, sizeof(void*))) {
+                        vt = *(void***)((BYTE*)factory + 8);
+                    }
+                    bool ok = false;
+                    if (vt && MemReadable(vt, sizeof(void*) * 7)) {
+                        BYTE* target = (BYTE*)vt[6];
+                        if (target >= g_base && target < g_base + g_startMenuSize &&
+                            (DWORD)(target - g_base) == RVA_CREATE_INSTANCE) {
+                            ok = true;
+                        }
+                    }
+                    if (ok) {
                         g_groupFactoryObj = factory; // 持有引用，进程生命周期
                         g_createSelf = (BYTE*)factory + 8;
                         g_createInst = (CreateInstFn)vt[6];
                         Log(L"[hook] group factory ok self=%p", g_createSelf);
                     } else {
-                        Log(L"[hook] factory vtable mismatch vt=%p slot6=%p", vt, vt ? vt[6] : nullptr);
+                        Log(L"[hook] factory vtable mismatch vt=%p", vt);
                     }
                 } else {
                     Log(L"[hook] DllGetActivationFactory failed hr=0x%08X", (unsigned)hr);
@@ -2748,11 +2489,14 @@ static void ResolveFunctions() {
 // StartMenu 会周期性从真实分类数据重建 CategorizedGroups，把内存态的改动还原。
 // UI 每次读取 CategorizedGroups 时，在交给 XAML 之前补齐改动，尽量避免中间态被渲染。
 static int32_t __stdcall CatGroups_Hook(void* self, void** out) {
+    HookCallScope scope;
+    if (!g_getCatGroupsOrig) return (int32_t)0x80004005;
+    if (!scope.running) return g_getCatGroupsOrig(self, out);
     int32_t hr = g_getCatGroupsOrig(self, out);
     static std::atomic<uint32_t> busy{0};
     if (hr >= 0 && out && busy.exchange(1) == 0) {
         if (GetTickCount64() - g_lastApplyMs.load() > 120) {
-            try { ApplyPass(); } catch (hresult_error const& e) { Log(L"[gg] apply hr 0x%08X", (unsigned)e.code().value); } catch (...) {}
+            try { ApplyPass(); } catch (hresult_error const& e) { Log(L"[gg] apply hr 0x%08X", (unsigned)e.code().value); } catch (...) { LogUnknownException(__LINE__); }
         }
         busy.store(0);
     }
@@ -2760,55 +2504,125 @@ static int32_t __stdcall CatGroups_Hook(void* self, void** out) {
 }
 
 static void InstallHooks() {
+    if (!g_supportedVersion) {
+        Log(L"[hook] unsupported/unknown StartMenu.dll version; all hooks skipped (safe degrade: UI stays native)");
+        return;
+    }
     int rc = (int)MH_Initialize();
     Log(L"[hook] MH_Initialize=%d", rc);
-    static const BYTE sigGetName[8] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B};
-    static const BYTE sigZoomed[8] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B};
-    static const BYTE sigCcCtx[8] = {0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41};
-    static const BYTE sigFrameCtx[8] = {0x48, 0x89, 0x5C, 0x24, 0x20, 0x55, 0x56, 0x57};
+    if (rc == 0) g_mhInitialized = true;
     auto tryHook = [](DWORD rva, BYTE const* sig, LPVOID detour, LPVOID* orig, char const* name) {
         if (!SigCheck(rva, sig, 8)) { Log(L"[hook] skip %S (signature mismatch)", name); return; }
         int c = (int)MH_CreateHook(g_base + rva, detour, orig);
         if (c != 0) Log(L"[hook] MH_CreateHook %S rc=%d", name, c);
         else Log(L"[hook] hooked %S at rva 0x%X", name, (unsigned)rva);
     };
-    tryHook(RVA_GET_DISPLAYNAME, sigGetName, (LPVOID)&GetDisplayName_Hook, (LPVOID*)&g_getDisplayNameOrig, "get_DisplayName");
-    tryHook(RVA_GET_ZOOMED_NAME, sigZoomed, (LPVOID)&GetZoomedName_Hook, (LPVOID*)&g_getZoomedNameOrig, "get_ZoomedOutDisplayName");
-    tryHook(RVA_CC_ON_CTX, sigCcCtx, (LPVOID)&CategoryCtx_Hook, (LPVOID*)&g_ccCtxOrig, "CategoryControl::OnContextRequested");
-    tryHook(RVA_FRAME_ON_CTX, sigFrameCtx, (LPVOID)&FrameCtx_Hook, (LPVOID*)&g_frameCtxOrig, "StartBlendedFlexFrame::OnContextRequested");
-    {
-        static const BYTE sigAllAppsCtx[8] = {0x48, 0x89, 0x5C, 0x24, 0x20, 0x55, 0x56, 0x57};
-        tryHook(RVA_ALLAPPS_ON_CTX, sigAllAppsCtx, (LPVOID)&AllAppsCtx_Hook, (LPVOID*)&g_allAppsCtxOrig, "AllAppsControl::OnContextRequested");
-        static const BYTE sigUnivTileCtx[8] = {0x48, 0x89, 0x5C, 0x24, 0x20, 0x55, 0x56, 0x57};
-        tryHook(RVA_UNIVTILE_ON_CTX, sigUnivTileCtx, (LPVOID)&UnivTileCtx_Hook, (LPVOID*)&g_univTileCtxOrig, "UniversalTileContainer::OnContextRequested");
-        static const BYTE sigCreateFlyout[8] = {0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x56, 0x48};
-        tryHook(RVA_CREATE_MENU_FLYOUT, sigCreateFlyout, (LPVOID)&CreateMenuFlyout_Hook, (LPVOID*)&g_createMenuFlyoutOrig, "CreateMenuFlyout");
-        static const BYTE sigSeeAllTapped[8] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83};
-        tryHook(RVA_SEEALL_TAPPED, sigSeeAllTapped, (LPVOID)&SeeAllTapped_Hook, (LPVOID*)&g_seeAllTappedOrig, "CategoryControl::SeeAllButtonTapped");
-        static const BYTE sigApplyTpl[8] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74};
-        tryHook(RVA_CC_ON_APPLY_TEMPLATE, sigApplyTpl, (LPVOID)&ApplyTpl_Hook, (LPVOID*)&g_applyTplOrig, "CategoryControl::OnApplyTemplate");
-    }
+    tryHook(RVA_GET_DISPLAYNAME, SIG_GET_DISPLAYNAME, (LPVOID)&GetDisplayName_Hook, (LPVOID*)&g_getDisplayNameOrig, "get_DisplayName");
+    tryHook(RVA_GET_ZOOMED_NAME, SIG_GET_ZOOMED_NAME, (LPVOID)&GetZoomedName_Hook, (LPVOID*)&g_getZoomedNameOrig, "get_ZoomedOutDisplayName");
+    tryHook(RVA_CC_ON_CTX, SIG_CC_ON_CTX, (LPVOID)&CategoryCtx_Hook, (LPVOID*)&g_ccCtxOrig, "CategoryControl::OnContextRequested");
+    tryHook(RVA_FRAME_ON_CTX, SIG_FRAME_ON_CTX, (LPVOID)&FrameCtx_Hook, (LPVOID*)&g_frameCtxOrig, "StartBlendedFlexFrame::OnContextRequested");
+    tryHook(RVA_ALLAPPS_ON_CTX, SIG_ALLAPPS_ON_CTX, (LPVOID)&AllAppsCtx_Hook, (LPVOID*)&g_allAppsCtxOrig, "AllAppsControl::OnContextRequested");
+    tryHook(RVA_UNIVTILE_ON_CTX, SIG_UNIVTILE_ON_CTX, (LPVOID)&UnivTileCtx_Hook, (LPVOID*)&g_univTileCtxOrig, "UniversalTileContainer::OnContextRequested");
+    tryHook(RVA_CREATE_MENU_FLYOUT, SIG_CREATE_MENU_FLYOUT, (LPVOID)&CreateMenuFlyout_Hook, (LPVOID*)&g_createMenuFlyoutOrig, "CreateMenuFlyout");
+    tryHook(RVA_SEEALL_TAPPED, SIG_SEEALL_TAPPED, (LPVOID)&SeeAllTapped_Hook, (LPVOID*)&g_seeAllTappedOrig, "CategoryControl::SeeAllButtonTapped");
+    tryHook(RVA_CC_ON_APPLY_TEMPLATE, SIG_CC_ON_APPLY_TEMPLATE, (LPVOID)&ApplyTpl_Hook, (LPVOID*)&g_applyTplOrig, "CategoryControl::OnApplyTemplate");
     // 关键：让 ApplyPass 走 trampoline，并在每次读取分组时补齐改动
-    {
-        static const BYTE sigCatGroups[8] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B};
-        if (SigCheck(RVA_CATEGORIZED_GROUPS, sigCatGroups, 8)) {
-            int c = (int)MH_CreateHook(g_base + RVA_CATEGORIZED_GROUPS, (LPVOID)&CatGroups_Hook, (LPVOID*)&g_getCatGroupsOrig);
-            if (c == 0 && g_getCatGroupsOrig) {
-                g_getCatGroups = g_getCatGroupsOrig;
-                Log(L"[hook] hooked CategorizedGroups (rebuild guard) at rva 0x%X orig=%p", (unsigned)RVA_CATEGORIZED_GROUPS, g_getCatGroupsOrig);
-            } else {
-                Log(L"[hook] MH_CreateHook CategorizedGroups rc=%d", c);
-            }
+    if (SigCheck(RVA_CATEGORIZED_GROUPS, SIG_CATEGORIZED_GROUPS, 8)) {
+        int c = (int)MH_CreateHook(g_base + RVA_CATEGORIZED_GROUPS, (LPVOID)&CatGroups_Hook, (LPVOID*)&g_getCatGroupsOrig);
+        if (c == 0 && g_getCatGroupsOrig) {
+            g_getCatGroups = g_getCatGroupsOrig;
+            Log(L"[hook] hooked CategorizedGroups (rebuild guard) at rva 0x%X orig=%p", (unsigned)RVA_CATEGORIZED_GROUPS, g_getCatGroupsOrig);
         } else {
-            Log(L"[hook] skip CategorizedGroups (signature mismatch)");
+            Log(L"[hook] MH_CreateHook CategorizedGroups rc=%d", c);
         }
+    } else {
+        Log(L"[hook] skip CategorizedGroups (signature mismatch)");
     }
     int e = (int)MH_EnableHook(MH_ALL_HOOKS);
     Log(L"[hook] MH_EnableHook=%d", e);
 }
 
-// ============================================================ 入口 / 线程
+// ============================================================ 入口 / 线程 / 生命周期
+static void ResetRuntimeStateForInit() {
+    std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+    g_base = nullptr;
+    g_startMenuSize = 0;
+    g_supportedVersion = false;
+    g_coreHwnd.store(nullptr);
+    g_menuVisible = true;
+    g_runMsg = 0;
+    { std::lock_guard<std::mutex> t(g_taskMu); g_uiTask = nullptr; }
+    g_customPtrToKey.clear();
+    g_customGroups.clear();
+    g_ccImplByKey.clear();
+    g_implByInner.clear();
+    g_dirtyKeys.clear();
+    g_nativeNames.clear();
+    g_apps.clear();
+    g_appOrder.clear();
+    g_activeMenu = nullptr;
+    g_pendingDialogOp = nullptr;
+    g_currentDialog = nullptr;
+    g_dialogHiding = false;
+    g_pickerBusy.store(false);
+    g_pendingPickOp = nullptr;
+    ClearImageCache();
+    g_lastSummary.clear();
+    g_smokeApplied = false;
+    g_dlgFgTimer = nullptr;
+    g_windowEventsInstalled = false;
+    g_hookActive.store(0);
+    g_lastApplyMs.store(0);
+    g_getDisplayNameOrig = nullptr;
+    g_getZoomedNameOrig = nullptr;
+    g_getCategoryId = nullptr;
+    g_getApps = nullptr;
+    g_getCatGroups = nullptr;
+    g_getCatGroupsOrig = nullptr;
+    g_tileGetName = nullptr;
+    g_suiteGetName = nullptr;
+    g_createInst = nullptr;
+    g_createSelf = nullptr;
+    g_ccCtxOrig = nullptr;
+    g_frameCtxOrig = nullptr;
+    g_allAppsCtxOrig = nullptr;
+    g_univTileCtxOrig = nullptr;
+    g_seeAllTappedOrig = nullptr;
+    g_applyTplOrig = nullptr;
+    g_onCategoryOpened = nullptr;
+    g_createMenuFlyoutOrig = nullptr;
+}
+
+static void StopUiResourcesOnThread() {
+    try { if (g_dlgFgTimer) g_dlgFgTimer.Stop(); } catch (hresult_error const& e) { Log(L"[life] stop timer hresult 0x%08X", (unsigned)e.code().value); } catch (...) { Log(L"[life] stop timer failed (unknown exception)"); }
+    g_dlgFgTimer = nullptr;
+    if (g_currentDialog && g_pendingDialogOp) {
+        try { g_currentDialog.Hide(); } catch (hresult_error const& e) { Log(L"[life] hide dialog hresult 0x%08X", (unsigned)e.code().value); } catch (...) { Log(L"[life] hide dialog failed (unknown exception)"); }
+    }
+    g_pendingDialogOp = nullptr;
+    g_currentDialog = nullptr;
+    g_dialogHiding = false;
+    g_smokeApplied = false;
+    g_activeMenu = nullptr;
+}
+
+static void StopUiResources() {
+    HWND core = g_coreHwnd.load();
+    if (core && IsWindow(core)) {
+        DWORD tid = GetWindowThreadProcessId(core, nullptr);
+        if (tid && tid == GetCurrentThreadId()) {
+            StopUiResourcesOnThread();
+            return;
+        }
+        if (RunOnUiThread(core, []() { StopUiResourcesOnThread(); }, 1500)) return;
+        Log(L"[life] UI thread busy/unavailable; timer will self-stop on next tick");
+        return;
+    }
+    StopUiResourcesOnThread();
+}
+
 static DWORD WINAPI WorkerThread(LPVOID) {
+    ResetRuntimeStateForInit();
     // 路径
     wchar_t buf[MAX_PATH];
     std::wstring local;
@@ -2821,78 +2635,176 @@ static DWORD WINAPI WorkerThread(LPVOID) {
     bool logEnabled = true;
     std::wstring logDir = dataDir + L"\\logs";
     std::wstring logName = L"w11cat.log";
+    bool settingsUnsafe = false;
     {
         std::string raw;
-        if (ReadFileUtf8(dataDir + L"\\settings.json", raw)) {
+        if (ReadFileUtf8(dataDir + L"\\settings.json", raw, 64 * 1024)) {
             JVal root;
-            size_t i = 0;
-            if (JParseValue(raw, i, root) && root.t == JVal::T::Obj) {
+            bool parsed = JParseDocument(raw, root) && root.t == JVal::T::Obj;
+            if (parsed) {
                 JVal const* lv = root.get("log");
                 if (lv && lv->t == JVal::T::Obj) {
                     JVal const* en = lv->get("enabled");
                     if (en && en->t == JVal::T::Bool) logEnabled = en->b;
                     std::string d = lv->str("dir");
-                    if (!d.empty()) logDir = U82W(d);
+                    if (!d.empty()) {
+                        std::wstring nd = SafeLocalPath(U82W(d), 900);
+                        if (nd.empty()) settingsUnsafe = true; else logDir = nd;
+                    }
                     std::string f = lv->str("file");
-                    if (!f.empty()) logName = U82W(f);
+                    if (!f.empty()) {
+                        std::wstring nf = U82W(f);
+                        bool bad = nf.empty() || nf.size() > 64 || nf == L"." || nf == L"..";
+                        for (wchar_t c : nf) {
+                            if (c < 0x20 || wcschr(L"\\/:*?\"<>|", c)) { bad = true; break; }
+                        }
+                        if (bad) settingsUnsafe = true; else logName = nf;
+                    }
                 }
+            } else {
+                settingsUnsafe = true;
             }
         }
     }
     if (logEnabled) {
-        CreateDirectoryW(logDir.c_str(), nullptr);
-        g_logPath = logDir + L"\\" + logName;
-        WIN32_FILE_ATTRIBUTE_DATA fad{};
-        if (GetFileAttributesExW(g_logPath.c_str(), GetFileExInfoStandard, &fad) && fad.nFileSizeLow > 4 * 1024 * 1024) {
-            std::wstring old = g_logPath + L".old";
-            DeleteFileW(old.c_str());
-            MoveFileW(g_logPath.c_str(), old.c_str());
+        if (!CreateDirectoryW(logDir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+            logEnabled = false;
         }
-        g_log = _wfsopen(g_logPath.c_str(), L"a", _SH_DENYNO);
+    }
+    if (logEnabled) {
+        if ((logDir + L"\\" + logName).size() > 900 || !OpenLogFile(logDir, logName)) logEnabled = false;
     }
     Log(L"==== w11cat attach pid=%lu ====", GetCurrentProcessId());
+    if (settingsUnsafe) Log(L"[cfg] settings.json contains unsafe/invalid fields; defaults used for those fields");
     {
         std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
         LoadConfigLocked();
         Log(L"[cfg] loaded customs=%d renames=%d icons=%d appDest=%d", (int)g_cfg.customs.size(), (int)g_cfg.renames.size(), (int)g_cfg.icons.size(), (int)g_cfg.appDest.size());
     }
     for (int i = 0; i < 150 && !g_base; i++) {
+        if (g_stopEvent && WaitForSingleObject(g_stopEvent, 0) == WAIT_OBJECT_0) break;
         g_base = (BYTE*)GetModuleHandleW(L"StartMenu.dll");
-        if (!g_base) Sleep(100);
+        if (!g_base) {
+            if (g_stopEvent) WaitForSingleObject(g_stopEvent, 100); else Sleep(100);
+        }
     }
-    if (!g_base) { Log(L"[init] StartMenu.dll not loaded, abort"); return 0; }
+    if (!g_base) {
+        Log(L"[init] StartMenu.dll not loaded or stop requested, abort");
+        int expected = (int)DllState::Initializing;
+        g_state.compare_exchange_strong(expected, (int)DllState::Unloaded);
+        return 0;
+    }
     Log(L"[init] StartMenu.dll base=%p", g_base);
+    ProbeStartMenuModuleInfo();
     g_runMsg = RegisterWindowMessageW(L"W11CatStudio.RunMsg");
     ResolveFunctions();
     InstallHooks();
+    {
+        int expected = (int)DllState::Initializing;
+        if (!g_state.compare_exchange_strong(expected, (int)DllState::Running, std::memory_order_acq_rel)) {
+            Log(L"[life] stop requested during init (state=%d); worker exit", expected);
+            return 0;
+        }
+    }
+    Log(L"[life] running");
     HWND core = nullptr;
     int tick = 0;
-    for (;;) {
+    while (g_state.load(std::memory_order_acquire) == (int)DllState::Running) {
+        if (g_stopEvent && WaitForSingleObject(g_stopEvent, 0) == WAIT_OBJECT_0) break;
         if (core && !IsWindow(core)) core = nullptr;
         if (!core) core = FindCoreWindow();
         if (core) {
             g_coreHwnd.store(core);
             int t = tick;
-            RunOnUiThread(core, [t]() { Tick(t); }, 2500);
+            RunOnUiThread(core, [t]() {
+                if (g_state.load(std::memory_order_acquire) == (int)DllState::Running) Tick(t);
+            }, 2500);
         }
         tick++;
-        Sleep(250);
+        if (g_stopEvent) {
+            if (WaitForSingleObject(g_stopEvent, 250) == WAIT_OBJECT_0) break;
+        } else {
+            Sleep(250);
+        }
     }
+    Log(L"[life] worker loop exit");
     return 0;
 }
 
-extern "C" __declspec(dllexport) void W11Cat_Uninstall() {
-    Log(L"[init] W11Cat_Uninstall requested");
-    MH_DisableHook(MH_ALL_HOOKS);
-    MH_Uninitialize();
+static bool StartWorkerLocked() {
+    int st = g_state.load(std::memory_order_acquire);
+    if (st == (int)DllState::Running || st == (int)DllState::Initializing) return true;
+    if (st == (int)DllState::Uninstalling) return false;
+    HANDLE old = g_workerThread.exchange(nullptr);
+    if (old) {
+        if (WaitForSingleObject(old, 5000) == WAIT_OBJECT_0) CloseHandle(old);
+        else { g_workerThread.store(old); Log(L"[life] previous worker still alive; refuse re-init"); return false; }
+    }
+    if (!g_stopEvent) g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_stopEvent) return false;
+    ResetEvent(g_stopEvent);
+    g_state.store((int)DllState::Initializing, std::memory_order_release);
+    HANDLE th = CreateThread(nullptr, 0, WorkerThread, nullptr, 0, nullptr);
+    if (!th) { g_state.store((int)DllState::Unloaded, std::memory_order_release); return false; }
+    g_workerThread.store(th);
+    return true;
 }
 
-BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
+extern "C" __declspec(dllexport) BOOL W11Cat_Initialize() {
+    std::lock_guard<std::mutex> lk(g_lifeMu);
+    bool ok = StartWorkerLocked();
+    Log(L"[life] W11Cat_Initialize -> %d", ok ? 1 : 0);
+    return ok ? TRUE : FALSE;
+}
+
+extern "C" __declspec(dllexport) void W11Cat_Uninstall() {
+    std::lock_guard<std::mutex> lk(g_lifeMu);
+    int prev = g_state.exchange((int)DllState::Uninstalling, std::memory_order_acq_rel);
+    if (prev == (int)DllState::Uninstalling) return; // already uninstalling / incomplete cleanup, keep state
+    if (prev == (int)DllState::Unloaded) {
+        HANDLE th0 = g_workerThread.exchange(nullptr);
+        if (th0) { WaitForSingleObject(th0, 1000); CloseHandle(th0); }
+        CloseLogFile();
+        g_state.store((int)DllState::Unloaded, std::memory_order_release);
+        return;
+    }
+    Log(L"[life] W11Cat_Uninstall begin (state=%d)", prev);
+    if (g_stopEvent) SetEvent(g_stopEvent);
+    StopUiResources();
+    if (g_mhInitialized) MH_DisableHook(MH_ALL_HOOKS);
+    bool workerOk = true;
+    HANDLE th = g_workerThread.exchange(nullptr);
+    if (th) {
+        DWORD w = WaitForSingleObject(th, 15000);
+        if (w == WAIT_OBJECT_0) { Log(L"[life] worker stopped"); CloseHandle(th); }
+        else { workerOk = false; Log(L"[life] worker stop TIMEOUT wait=%lu", w); CloseHandle(th); }
+    }
+    for (int i = 0; i < 500 && g_hookActive.load(std::memory_order_acquire) > 0; i++) Sleep(10);
+    bool hooksOk = (g_hookActive.load(std::memory_order_acquire) == 0);
+    if (!hooksOk) Log(L"[life] hook callbacks still active=%d; refuse MH_Uninitialize", (int)g_hookActive.load());
+    if (!workerOk || !hooksOk) {
+        Log(L"[life] uninstall incomplete workerOk=%d hooksOk=%d (DLL must remain loaded)", (int)workerOk, (int)hooksOk);
+        return;
+    }
+    if (g_mhInitialized) {
+        int rc = (int)MH_Uninitialize();
+        g_mhInitialized = false;
+        Log(L"[life] MH_Uninitialize=%d", rc);
+    }
+    g_state.store((int)DllState::Unloaded, std::memory_order_release);
+    Log(L"[life] uninstall done");
+    CloseLogFile();
+}
+
+BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinst);
-        InitializeCriticalSection(&g_logLock);
-        HANDLE t = CreateThread(nullptr, 0, WorkerThread, nullptr, 0, nullptr);
-        if (t) CloseHandle(t);
+        // DllMain 只做最小工作：创建停止事件并启动 worker 线程（路径/配置/Hook 均在 worker 内完成）。
+        StartWorkerLocked();
+    } else if (reason == DLL_PROCESS_DETACH) {
+        // 不在这里做复杂清理（loader lock）。宿主应先调用 W11Cat_Uninstall 再卸载 DLL；
+        // 这里仅发出停止信号，尽量减少 detach 后线程继续运行。
+        if (reserved == nullptr && g_stopEvent) SetEvent(g_stopEvent);
     }
     return TRUE;
 }

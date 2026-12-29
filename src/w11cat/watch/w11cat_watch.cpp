@@ -1,7 +1,7 @@
-// w11cat-watch.exe — 无窗口常驻跟随注入器
-// 轮询 StartMenuExperienceHost.exe，宿主启动/重启后自动注入同目录的 w11cat.dll。
-// 用 Windows 子系统编译（无控制台），登录自启时不会闪任何窗口；
-// 同一会话只跑一个实例，重复触发直接退出。
+// w11cat-watch.exe — windowless resident injector.
+// Polls StartMenuExperienceHost.exe and injects w11cat.dll from its own install
+// directory after verifying path + SHA-256, using minimal process rights and
+// safe remote-thread / remote-memory lifecycle handling.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <tlhelp32.h>
@@ -9,8 +9,14 @@
 #include <cstdio>
 #include <cwchar>
 #include <cstdarg>
+#include <cstdint>
 #include <string>
+#include <vector>
 #include <map>
+
+#include "sha256.h"
+#include "inject_policy.h"
+#include "expected_dll_hash.h"
 
 static CRITICAL_SECTION g_logLock;
 static std::wstring g_logPath;
@@ -60,9 +66,6 @@ static void InitLog() {
     if (n > 0 && n < MAX_PATH) {
         dir = base;
         dir += L"\\w11cat\\logs";
-    }
-    if (!dir.empty()) {
-        // 逐级创建：%LOCALAPPDATA%\w11cat 与 \logs
         std::wstring step = base;
         step += L"\\w11cat";
         CreateDirectoryW(step.c_str(), nullptr);
@@ -78,7 +81,58 @@ static bool FileExistsW(const std::wstring& p) {
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-// 进程创建时间作为身份标识：同一 pid 被复用时创建时间不同，可据此判断要不要重新注入
+static std::wstring GetModulePath(HMODULE mod) {
+    std::wstring buf(512, L'\0');
+    for (;;) {
+        DWORD n = GetModuleFileNameW(mod, buf.data(), (DWORD)buf.size());
+        if (n == 0) return L"";
+        if (n < buf.size() - 1) { buf.resize(n); return buf; }
+        if (buf.size() >= 32768) { buf.resize(n); return buf; }
+        buf.resize(buf.size() * 2);
+    }
+}
+
+static std::wstring FullPathOf(const std::wstring& p) {
+    if (p.empty()) return L"";
+    DWORD need = GetFullPathNameW(p.c_str(), 0, nullptr, nullptr);
+    if (need == 0) return L"";
+    std::wstring out(need, L'\0');
+    DWORD n = GetFullPathNameW(p.c_str(), need, out.data(), nullptr);
+    if (n == 0 || n >= need) return L"";
+    out.resize(n);
+    // Prefer long path form for consistent comparisons (best effort).
+    DWORD longNeed = GetLongPathNameW(out.c_str(), nullptr, 0);
+    if (longNeed > 0) {
+        std::wstring l(need + longNeed + 2, L'\0');
+        DWORD ln = GetLongPathNameW(out.c_str(), l.data(), (DWORD)l.size());
+        if (ln > 0 && ln < l.size()) { l.resize(ln); out = l; }
+    }
+    return out;
+}
+
+static bool IsHex64(const std::string& s) {
+    if (s.size() != 64) return false;
+    for (char c : s) {
+        bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static std::string LowerAscii(std::string s) {
+    for (char& c : s) if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');
+    return s;
+}
+
+static std::string EmbeddedExpectedHash() {
+    std::wstring w = W11CAT_EXPECTED_DLL_SHA256;
+    std::string s;
+    s.reserve(w.size());
+    for (wchar_t c : w) s.push_back((char)c);
+    return LowerAscii(s);
+}
+
+// Process creation time as identity: same pid reused => different start time.
 static ULONGLONG ProcStartKey(DWORD pid) {
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!h) return 0;
@@ -89,9 +143,8 @@ static ULONGLONG ProcStartKey(DWORD pid) {
     return key;
 }
 
-// 该进程是否已经加载了 w11cat.dll（模块快照失败时返回 false，交给注入流程判定）
-static bool HasModule(DWORD pid, const wchar_t* moduleName) {
-    // Toolhelp 模块快照首次调用常返回 ERROR_BAD_LENGTH，必须重试
+// Toolhelp module snapshot with retry for ERROR_BAD_LENGTH.
+static bool HasModuleByName(DWORD pid, const wchar_t* moduleName) {
     HANDLE snap = INVALID_HANDLE_VALUE;
     for (int attempt = 0; attempt < 5; attempt++) {
         snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
@@ -112,93 +165,329 @@ static bool HasModule(DWORD pid, const wchar_t* moduleName) {
     return found;
 }
 
-static bool Inject(DWORD pid, const std::wstring& dll, std::wstring& err) {
-    HANDLE hp = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION |
-                            PROCESS_VM_WRITE | PROCESS_VM_READ, FALSE, pid);
+static bool HasModulePath(DWORD pid, const std::wstring& expectedPath) {
+    HANDLE snap = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 5; attempt++) {
+        snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+        if (snap != INVALID_HANDLE_VALUE) break;
+        if (GetLastError() != ERROR_BAD_LENGTH) return false;
+        Sleep(10);
+    }
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    MODULEENTRY32W me{};
+    me.dwSize = sizeof(me);
+    bool found = false;
+    if (Module32FirstW(snap, &me)) {
+        do {
+            std::wstring p = FullPathOf(me.szExePath);
+            if (!p.empty() && _wcsicmp(p.c_str(), expectedPath.c_str()) == 0) { found = true; break; }
+        } while (Module32NextW(snap, &me));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+struct VerifiedDll {
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    std::wstring path;
+    std::string sha256;
+    LONGLONG size = 0;
+};
+
+static void CloseVerifiedDll(VerifiedDll& d) {
+    if (d.hFile != INVALID_HANDLE_VALUE) { CloseHandle(d.hFile); d.hFile = INVALID_HANDLE_VALUE; }
+}
+
+// Opens the DLL without allowing writers/deleters (denies TOCTOU replacement),
+// rejects reparse points, hashes the opened handle and compares with the
+// SHA-256 embedded at build time. The handle stays open until injection and
+// target-module verification finish.
+static bool OpenAndVerifyDll(const std::wstring& path, const std::string& expectedHash, VerifiedDll& out, std::wstring& err) {
+    if (!IsHex64(expectedHash)) {
+        err = L"watcher 未内置有效的期望 SHA-256（构建脚本未生成 expected_dll_hash.h）";
+        return false;
+    }
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        err = L"无法打开 DLL err=" + std::to_wstring(GetLastError());
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION fi{};
+    if (!GetFileInformationByHandle(h, &fi)) {
+        DWORD e = GetLastError();
+        CloseHandle(h);
+        err = L"GetFileInformationByHandle err=" + std::to_wstring(e);
+        return false;
+    }
+    if (fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        CloseHandle(h);
+        err = L"拒绝注入：DLL 是重解析点/符号链接";
+        return false;
+    }
+    ULONGLONG size = ((ULONGLONG)fi.nFileSizeHigh << 32) | fi.nFileSizeLow;
+    if (size == 0 || size > 32ULL * 1024ULL * 1024ULL) {
+        CloseHandle(h);
+        err = L"拒绝注入：DLL 文件大小异常";
+        return false;
+    }
+    w11sha::Sha256 sha;
+    std::vector<BYTE> buf(64 * 1024);
+    ULONGLONG total = 0;
+    for (;;) {
+        DWORD rd = 0;
+        if (!ReadFile(h, buf.data(), (DWORD)buf.size(), &rd, nullptr)) {
+            DWORD e = GetLastError();
+            CloseHandle(h);
+            err = L"读取 DLL 失败 err=" + std::to_wstring(e);
+            return false;
+        }
+        if (rd == 0) break;
+        total += rd;
+        if (total > size) break;
+        sha.Update(buf.data(), rd);
+    }
+    if (total != size) {
+        CloseHandle(h);
+        err = L"读取 DLL 字节数不一致";
+        return false;
+    }
+    std::string actual = sha.FinalHex();
+    if (actual != expectedHash) {
+        CloseHandle(h);
+        err = L"DLL SHA-256 校验失败：期望 " + std::wstring(expectedHash.begin(), expectedHash.end()) +
+              L" 实际 " + std::wstring(actual.begin(), actual.end());
+        return false;
+    }
+    out.hFile = h;
+    out.path = path;
+    out.sha256 = actual;
+    out.size = (LONGLONG)size;
+    return true;
+}
+
+struct PendingCleanup {
+    HANDLE hp = nullptr;
+    HANDLE th = nullptr;
+    void* mem = nullptr;
+    DWORD pid = 0;
+};
+
+static std::vector<PendingCleanup> g_pendingCleanup;
+
+// Only runs when deferred remote-memory cleanup is provably safe:
+//  - thread signaled (WAIT_OBJECT_0)
+//  - target process exited (memory already gone; handles can close)
+static void CleanupDeferred(bool verbose) {
+    for (size_t i = 0; i < g_pendingCleanup.size();) {
+        PendingCleanup& p = g_pendingCleanup[i];
+        DWORD w = WaitForSingleObject(p.th, 0);
+        if (w == WAIT_OBJECT_0) {
+            DWORD code = 0;
+            BOOL got = GetExitCodeThread(p.th, &code);
+            BOOL freed = VirtualFreeEx(p.hp, p.mem, 0, MEM_RELEASE);
+            if (verbose) LogLine(L"deferred cleanup pid=%lu thread finished code=%lu got=%d freed=%d", p.pid, code, (int)got, (int)freed);
+            CloseHandle(p.th);
+            CloseHandle(p.hp);
+            g_pendingCleanup.erase(g_pendingCleanup.begin() + (ptrdiff_t)i);
+        } else if (w == WAIT_FAILED) {
+            // Cannot prove thread finished; do NOT free remote memory.
+            if (verbose) LogLine(L"deferred cleanup pid=%lu wait failed err=%lu; remote memory not touched", p.pid, GetLastError());
+            CloseHandle(p.th);
+            CloseHandle(p.hp);
+            g_pendingCleanup.erase(g_pendingCleanup.begin() + (ptrdiff_t)i);
+        } else {
+            ++i;
+        }
+    }
+}
+
+// Minimal rights needed:
+//  PROCESS_CREATE_THREAD (CreateRemoteThread)
+//  PROCESS_VM_OPERATION  (VirtualAllocEx / VirtualFreeEx)
+//  PROCESS_VM_WRITE      (WriteProcessMemory)
+// No PROCESS_ALL_ACCESS, no VM_READ, no TERMINATE/CREATE_PROCESS.
+static const DWORD kInjectAccess = PROCESS_CREATE_THREAD | PROCESS_VM_OPERATION | PROCESS_VM_WRITE;
+
+static bool Inject(DWORD pid, VerifiedDll& dll, std::wstring& res) {
+    HANDLE hp = OpenProcess(kInjectAccess, FALSE, pid);
     if (!hp) {
-        err = L"OpenProcess err=" + std::to_wstring(GetLastError());
+        DWORD e = GetLastError();
+        res = L"OpenProcess err=" + std::to_wstring(e);
+        if (e == ERROR_ACCESS_DENIED) res += L" (权限不足/受保护进程)";
+        else if (e == ERROR_INVALID_PARAMETER) res += L" (进程已退出)";
         return false;
     }
     HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
     auto loadLib = (LPTHREAD_START_ROUTINE)GetProcAddress(k32, "LoadLibraryW");
-    if (!loadLib) { CloseHandle(hp); err = L"GetProcAddress LoadLibraryW failed"; return false; }
+    if (!loadLib) { CloseHandle(hp); res = L"GetProcAddress LoadLibraryW failed"; return false; }
 
-    size_t bytes = (dll.size() + 1) * sizeof(wchar_t);
+    if (dll.path.size() > 32767) { CloseHandle(hp); res = L"DLL path too long"; return false; }
+    size_t bytes = (dll.path.size() + 1) * sizeof(wchar_t);
     void* mem = VirtualAllocEx(hp, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!mem) { CloseHandle(hp); err = L"VirtualAllocEx err=" + std::to_wstring(GetLastError()); return false; }
-    SIZE_T written = 0;
-    if (!WriteProcessMemory(hp, mem, dll.c_str(), bytes, &written)) {
-        VirtualFreeEx(hp, mem, 0, MEM_RELEASE);
+    if (!mem) {
+        DWORD e = GetLastError();
         CloseHandle(hp);
-        err = L"WriteProcessMemory err=" + std::to_wstring(GetLastError());
+        res = L"VirtualAllocEx err=" + std::to_wstring(e);
+        return false;
+    }
+    SIZE_T written = 0;
+    if (!WriteProcessMemory(hp, mem, dll.path.c_str(), bytes, &written) || written != bytes) {
+        DWORD e = GetLastError();
+        if (!VirtualFreeEx(hp, mem, 0, MEM_RELEASE)) { /* best effort on failure path */ }
+        CloseHandle(hp);
+        res = L"WriteProcessMemory err=" + std::to_wstring(e) + L" written=" + std::to_wstring(written);
         return false;
     }
     DWORD tid = 0;
     HANDLE th = CreateRemoteThread(hp, nullptr, 0, loadLib, mem, 0, &tid);
     if (!th) {
+        DWORD e = GetLastError();
         VirtualFreeEx(hp, mem, 0, MEM_RELEASE);
         CloseHandle(hp);
-        err = L"CreateRemoteThread err=" + std::to_wstring(GetLastError());
+        res = L"CreateRemoteThread err=" + std::to_wstring(e);
         return false;
     }
-    WaitForSingleObject(th, 15000);
+
+    DWORD wr = WaitForSingleObject(th, 15000);
+    if (!w11policy::ShouldFreeRemoteMemoryAfterWait(wr)) {
+        if (w11policy::IsWaitTimeout(wr)) {
+            // Thread may still be using the remote path buffer: do NOT free.
+            g_pendingCleanup.push_back(PendingCleanup{hp, th, mem, pid});
+            res = L"WaitTimeout（线程仍在运行，远程参数内存保留待线程结束后清理）";
+            return false;
+        }
+        // WAIT_FAILED / unexpected: cannot prove thread ended; do not free remote memory.
+        DWORD we = GetLastError();
+        CloseHandle(th);
+        CloseHandle(hp);
+        res = L"WaitForSingleObject err=" + std::to_wstring(we) + L"（未释放远程内存）";
+        return false;
+    }
+
     DWORD code = 0;
-    GetExitCodeThread(th, &code);
+    BOOL gotCode = GetExitCodeThread(th, &code);
+    bool loaded = gotCode && code != 0 && HasModulePath(pid, dll.path);
+    BOOL freed = VirtualFreeEx(hp, mem, 0, MEM_RELEASE);
     CloseHandle(th);
-    VirtualFreeEx(hp, mem, 0, MEM_RELEASE);
     CloseHandle(hp);
-    if (code == 0) { err = L"LoadLibraryW returned 0（宿主内加载失败）"; return false; }
+    if (!gotCode) { res = L"GetExitCodeThread failed"; return false; }
+    if (code == 0) { res = L"LoadLibraryW returned 0（宿主内加载失败）"; return false; }
+    if (!loaded) {
+        wchar_t buf[96];
+        swprintf(buf, 96, L"LoadLibraryW=0x%lX 但目标进程未找到已加载模块（free=%d）", code, (int)freed);
+        res = buf;
+        return false;
+    }
+    if (!freed) {
+        wchar_t buf[96];
+        swprintf(buf, 96, L"0x%lX（警告：VirtualFreeEx 失败 err=%lu）", code, GetLastError());
+        res = buf;
+        return true;
+    }
     wchar_t buf[64];
-    swprintf(buf, 64, L"0x%llX", (unsigned long long)code);
-    err = buf;
+    swprintf(buf, 64, L"0x%lX", code);
+    res = buf;
     return true;
 }
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
-    // 单实例：计划任务每 2 分钟重复触发，已在跑时直接退出
-    HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\w11cat_watch_singleton");
-    if (mtx && GetLastError() == ERROR_ALREADY_EXISTS) return 0;
-
     InitLog();
 
-    std::wstring dll;
-    int interval = 800;  // 800ms 轮询：宿主启动后最多 0.8 秒被注入，CPU 占用比 300ms 低一个量级
+    std::wstring exePath = GetModulePath(nullptr);
+    std::wstring exeFull = FullPathOf(exePath);
+    std::wstring exeDir;
+    if (!exeFull.empty()) {
+        size_t pos = exeFull.find_last_of(L"\\/");
+        if (pos != std::wstring::npos) exeDir = exeFull.substr(0, pos);
+    }
+    std::wstring expectedDll = exeDir.empty() ? L"" : exeDir + L"\\w11cat.dll";
+
+    std::wstring dllArg;
+    int interval = 800;
+    bool verifyOnly = false;
+    bool devUnsafe = false;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv) {
         for (int i = 1; i < argc; i++) {
-            if (_wcsicmp(argv[i], L"--dll") == 0 && i + 1 < argc) dll = argv[++i];
+            if (_wcsicmp(argv[i], L"--dll") == 0 && i + 1 < argc) dllArg = argv[++i];
             else if (_wcsicmp(argv[i], L"--interval") == 0 && i + 1 < argc) interval = _wtoi(argv[++i]);
+            else if (_wcsicmp(argv[i], L"--verify-only") == 0) verifyOnly = true;
+            else if (_wcsicmp(argv[i], L"--dev-unsafe") == 0) devUnsafe = true;
         }
         LocalFree(argv);
     }
-    if (dll.empty()) {
-        wchar_t exe[MAX_PATH]{};
-        GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        std::wstring p = exe;
-        size_t pos = p.find_last_of(L"\\/");
-        if (pos != std::wstring::npos) p = p.substr(0, pos);
-        dll = p + L"\\w11cat.dll";
+
+    std::wstring dll = expectedDll;
+    if (!dllArg.empty()) {
+        std::wstring full = FullPathOf(dllArg);
+        if (full.empty()) {
+            LogLine(L"verify FAILED: invalid --dll path");
+            return 2;
+        }
+        bool sameAsExpected = !expectedDll.empty() && _wcsicmp(full.c_str(), expectedDll.c_str()) == 0;
+        if (!sameAsExpected) {
+            // Expected install-directory rule; only an explicit development build
+            // (W11CAT_DEV_BUILD) may opt into unsafe custom paths.
+#ifdef W11CAT_DEV_BUILD
+            if (!devUnsafe) {
+                LogLine(L"verify FAILED: --dll is outside watcher directory (pass --dev-unsafe for dev build): %s", full.c_str());
+                return 2;
+            }
+            LogLine(L"[DEV MODE] unsafe custom DLL path accepted: %s", full.c_str());
+#else
+            (void)devUnsafe;
+            LogLine(L"verify FAILED: --dll must be %s（拒绝加载错误路径的同名 DLL）", expectedDll.c_str());
+            return 2;
+#endif
+        }
+        dll = full;
     }
-    if (dll.find(L'\\') == std::wstring::npos) {
-        wchar_t cwd[MAX_PATH]{};
-        GetCurrentDirectoryW(MAX_PATH, cwd);
-        dll = std::wstring(cwd) + L"\\" + dll;
-    }
-    if (!FileExistsW(dll)) {
+    if (dll.empty() || !FileExistsW(dll)) {
         LogLine(L"watcher start pid=%lu 但 DLL 不存在: %s", GetCurrentProcessId(), dll.c_str());
         return 1;
     }
     if (interval < 100) interval = 100;
+
+    std::string expectedHash = EmbeddedExpectedHash();
+    bool hashSkipped = false;
+#ifdef W11CAT_DEV_BUILD
+    if (devUnsafe) hashSkipped = true;
+#endif
+
+    if (verifyOnly) {
+        VerifiedDll vd;
+        std::wstring err;
+        bool ok = false;
+        if (hashSkipped) {
+            err = L"dev-unsafe build skips hash verification";
+        } else {
+            ok = OpenAndVerifyDll(dll, expectedHash, vd, err);
+            if (ok) {
+                std::wstring hw(vd.sha256.begin(), vd.sha256.end());
+                LogLine(L"verify OK path=%s size=%lld sha256=%s", dll.c_str(), vd.size, hw.c_str());
+                CloseVerifiedDll(vd);
+            } else {
+                LogLine(L"verify FAILED path=%s reason=%s", dll.c_str(), err.c_str());
+            }
+        }
+        return ok ? 0 : 2;
+    }
+
+    HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\w11cat_watch_singleton");
+    if (mtx && GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+
     LogLine(L"watcher start pid=%lu dll=%s interval=%d", GetCurrentProcessId(), dll.c_str(), interval);
 
-    std::map<DWORD, ULONGLONG> retryAfter;  // 注入失败后 30 秒内不重试，避免刷日志
-    std::map<DWORD, ULONGLONG> lastInject;  // 同一 pid 的注入节流
+    std::map<DWORD, ULONGLONG> retryAfter;
+    std::map<DWORD, ULONGLONG> lastInject;
     std::map<DWORD, int> failCount;
-    std::map<DWORD, ULONGLONG> injectedAt;  // pid -> 进程创建时间：已注入的宿主不再做模块快照
-    bool firstRound = true;
+    std::map<DWORD, ULONGLONG> injectedAt;
+    ULONGLONG lastDllErrorLog = 0;
 
     for (;;) {
+        CleanupDeferred(true);
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snap != INVALID_HANDLE_VALUE) {
             PROCESSENTRY32W pe{};
@@ -213,19 +502,37 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                         auto ii = injectedAt.find(pid);
                         if (ii != injectedAt.end() && ii->second == startKey) continue;
                     }
-                    if (HasModule(pid, L"w11cat.dll")) {
+                    if (HasModuleByName(pid, L"w11cat.dll")) {
                         if (startKey) injectedAt[pid] = startKey;
                         continue;
                     }
                     ULONGLONG now = GetTickCount64();
                     auto it = retryAfter.find(pid);
                     if (it != retryAfter.end() && now < it->second) continue;
-                    // 同一 pid 至少间隔 5 秒才再次尝试，避免快照偶发失败时把引用计数刷爆
                     auto li = lastInject.find(pid);
                     if (li != lastInject.end() && now - li->second < 5000) continue;
                     lastInject[pid] = now;
+
+                    VerifiedDll vd;
+                    std::wstring verr;
+                    bool verified = hashSkipped || OpenAndVerifyDll(dll, expectedHash, vd, verr);
+                    if (!verified) {
+                        if (now - lastDllErrorLog > 30000) {
+                            lastDllErrorLog = now;
+                            LogLine(L"integrity REFUSED pid=%lu %s（禁止注入）", pid, verr.c_str());
+                        }
+                        retryAfter[pid] = now + 30000;
+                        continue;
+                    }
                     std::wstring res;
-                    if (Inject(pid, dll, res)) {
+                    bool ok = false;
+                    if (hashSkipped) {
+                        res = L"dev-unsafe hash skipped";
+                    } else {
+                        ok = Inject(pid, vd, res);
+                    }
+                    CloseVerifiedDll(vd);
+                    if (ok) {
                         failCount.erase(pid);
                         retryAfter.erase(pid);
                         if (startKey) injectedAt[pid] = startKey;
@@ -239,7 +546,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             }
             CloseHandle(snap);
         }
-        if (firstRound) { firstRound = false; }
         Sleep((DWORD)interval);
     }
     return 0;

@@ -1,0 +1,47 @@
+name: Release Build (artifacts only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version (e.g. 1.0.0)
+        required: true
+        default: 1.0.0
+
+permissions:
+  contents: read
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup zig 0.15.2
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+
+      - name: Build and update dist
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\build_zig.ps1 -UpdateDist
+
+      - name: Run tests
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1
+
+      - name: Generate release metadata + deterministic archive
+        shell: powershell
+        run: |
+          $ver = '${{ github.event.inputs.version }}'
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\make_release.ps1 -Version $ver -UpdateMetadata -SourceCommit '${{ github.sha }}'
+
+      - name: Upload unsigned release artifacts (manual signing required before public release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: w11cat-release-unsigned
+          path: |
+            build/release/w11cat-*.zip
+            build/release/SHA256SUMS.txt
+            release/release.json

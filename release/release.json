@@ -1,0 +1,36 @@
+{
+    "product":  "w11cat",
+    "version":  "1.0.0",
+    "releaseTag":  "v1.0.0",
+    "sourceCommit":  "18416194091e1baa6e75ead6c8cc690ddcb40739",
+    "builtAtUtc":  "2026-12-29T16:42:57Z",
+    "toolchain":  {
+                      "zig":  "0.15.2",
+                      "windowsSdk":  "10.0.22621.0",
+                      "cppwinrt":  "Windows SDK 10.0.22621.0",
+                      "minhook":  {
+                                      "version":  "vendored snapshot",
+                                      "filesDigestSha256":  "2fecc858e62de68b7b237f15d6fab05524c7498de64498c00c584ad0c24d8831"
+                                  }
+                  },
+    "buildArgs":  "-target x86_64-windows-gnu -std=c++20 -O2 -shared -DUNICODE -D_UNICODE (see tools/build_zig.ps1)",
+    "artifacts":  {
+                      "w11cat.dll":  {
+                                         "sha256":  "a746f0899d520b74abff14a3e55cee0cb81b14e0154f148e9dffbc9511afae4c",
+                                         "size":  780288
+                                     },
+                      "w11cat-watch.exe":  {
+                                               "sha256":  "dd265ba69162bab787ff75768f9d9063f77c4eebf63e092c9bef1b540b3e7b7f",
+                                               "size":  432128
+                                           }
+                  },
+    "signature":  {
+                      "signed":  false,
+                      "required":  false,
+                      "status":  "NotSigned",
+                      "publisherSubject":  "",
+                      "publisherThumbprint":  "",
+                      "note":  "Unsigned release: no trusted code-signing certificate configured; integrity enforced by SHA-256 release metadata and embedded watcher hash"
+                  },
+    "requiresDllSha256":  "a746f0899d520b74abff14a3e55cee0cb81b14e0154f148e9dffbc9511afae4c"
+}

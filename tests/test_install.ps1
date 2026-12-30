@@ -643,6 +643,154 @@ try {
         Check (Test-Path -LiteralPath (Join-Path (Join-Path $txn.Dir 'old') 'w11cat.dll')) ('orphan [' + $kind + ']: backup kept')
     }
 
+    # ---- 16. rollback preflight backup hash verification ----
+    function Get-TextSha256([string]$text) {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $bytes = [Text.Encoding]::UTF8.GetBytes($text)
+            $hash = $sha.ComputeHash($bytes)
+            return ([BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
+        } finally { $sha.Dispose() }
+    }
+    $goodOld = 'previous-good-bytes'
+    $newDeployed = 'newly-deployed-bytes'
+    $preGood = Get-TextSha256 $goodOld
+    $newGood = Get-TextSha256 $newDeployed
+    function Invoke-BackupCase([string]$label, [string]$phase, $targetContent, $backupContent, [bool]$expectOk, [string]$errorPattern, [string]$expectTargetHash = '') {
+        foreach ($kind in @('recovery', 'guard')) {
+            $d = New-InstallDir ($label + '-' + $kind)
+            $tx = New-W11CatTransaction -InstallDir $d -Version '1' -SourceCommit 'c'
+            $tx.State.files = @([pscustomobject]@{ name = 'w11cat.dll'; existed = $true; preSha = $preGood; newSha = $newGood })
+            $targetPath = Join-Path $d 'w11cat.dll'
+            if ($null -ne $targetContent) { [IO.File]::WriteAllText($targetPath, [string]$targetContent, (New-Object Text.UTF8Encoding($false))) }
+            $backupPath = Join-Path (Join-Path $tx.Dir 'old') 'w11cat.dll'
+            $backupBytes = $null
+            if ($null -ne $backupContent) {
+                [IO.File]::WriteAllText($backupPath, [string]$backupContent, (New-Object Text.UTF8Encoding($false)))
+                $backupBytes = [IO.File]::ReadAllBytes($backupPath)
+            }
+            Set-W11CatTxPhase -TxDir $tx.Dir -State $tx.State -Phase $phase
+            $beforeHash = $(if (Test-Path -LiteralPath $targetPath -PathType Leaf) { Get-FileSha256Hex -Path $targetPath } else { '' })
+            if ($kind -eq 'recovery') { $r = Invoke-W11CatTransactionRecovery -InstallDir $d; $txt = @($r.Errors) -join ' ' }
+            else { $r = Invoke-W11CatUninstallTxnGuard -InstallDir $d; $txt = @($r.Errors) -join ' ' }
+            $afterHash = $(if (Test-Path -LiteralPath $targetPath -PathType Leaf) { Get-FileSha256Hex -Path $targetPath } else { '' })
+            Check ($r.Ok -eq $expectOk) ($label + ' [' + $kind + ']: result Ok=' + $expectOk)
+            if (-not $expectOk) {
+                Check ($afterHash -eq $beforeHash) ($label + ' [' + $kind + ']: installed target hash unchanged')
+                $backupOk = $true
+                if ($null -ne $backupBytes) {
+                    if (-not (Test-Path -LiteralPath $backupPath -PathType Leaf)) { $backupOk = $false }
+                    else {
+                        $nowBytes = [IO.File]::ReadAllBytes($backupPath)
+                        if ($nowBytes.Length -ne $backupBytes.Length) { $backupOk = $false }
+                        else { for ($i = 0; $i -lt $nowBytes.Length; $i++) { if ($nowBytes[$i] -ne $backupBytes[$i]) { $backupOk = $false; break } } }
+                    }
+                }
+                Check $backupOk ($label + ' [' + $kind + ']: backup present and byte-identical')
+                Check (Test-Path -LiteralPath $tx.Dir) ($label + ' [' + $kind + ']: transaction dir not cleaned')
+                Check ($txt -match $errorPattern) ($label + ' [' + $kind + ']: failure reason recorded')
+            } else {
+                Check ($afterHash -eq $expectTargetHash) ($label + ' [' + $kind + ']: target restored/unchanged as expected')
+                Check (-not (Test-Path -LiteralPath $tx.Dir)) ($label + ' [' + $kind + ']: transaction dir cleaned after verified rollback')
+            }
+        }
+    }
+    Invoke-BackupCase 'b-mismatch' 'Deploying' 'current-other-content' 'corrupted-backup' $false 'backup content hash mismatch'
+    Invoke-BackupCase 'b-mismatch-newtarget' 'Deploying' $newDeployed 'corrupted-backup' $false 'backup content hash mismatch'
+    Invoke-BackupCase 'b-mismatch-other' 'Failed' 'arbitrary-other-content' 'corrupted-backup' $false 'backup content hash mismatch'
+    Invoke-BackupCase 'b-good-restore' 'Deploying' $newDeployed $goodOld $true '' $preGood
+    Invoke-BackupCase 'b-missing-target-pre' 'Verifying' $goodOld $null $true '' $preGood
+    Invoke-BackupCase 'b-missing-target-other' 'Deploying' 'unexpected-current-content' $null $false 'backup missing and installed file differs'
+    Invoke-BackupCase 'b-missing-target-none' 'Deploying' $null $null $false 'backup missing and installed file missing'
+
+    # ---- 17. legacy PowerShell watcher stop confirmation (injectable process queries) ----
+    $legacyDir = New-InstallDir 'legacy17'
+    $legacyWatcherCmd = Join-Path $legacyDir 'watch.ps1'
+    $script:lgStopCalls = 0
+    $script:lgAlive = $true
+    $script:lgPidCalls = 0
+    $script:lgTime = [DateTime]::UtcNow
+    $script:lgProc = [pscustomobject]@{
+        ProcessId = 666001
+        Name = 'powershell.exe'
+        CommandLine = ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + $legacyWatcherCmd + '"')
+        CreationDate = $script:lgTime
+        ExecutablePath = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+    }
+    $script:lgProcReused = [pscustomobject]@{
+        ProcessId = 666001
+        Name = 'powershell.exe'
+        CommandLine = $script:lgProc.CommandLine
+        CreationDate = $script:lgTime.AddSeconds(30)
+        ExecutablePath = $script:lgProc.ExecutablePath
+    }
+    $qLegacyThrow = { param($f) throw 'legacy cim boom' }
+    $liFail = Get-W11CatLegacyWatcherInfo -InstallDir $legacyDir -ProcessQuery $qLegacyThrow
+    Check ((-not $liFail.EnumerationOk) -and ($liFail.Status -eq 'query-failed') -and ($liFail.Error -match 'legacy cim boom')) 'legacy: enumeration query failure reported (not empty)'
+    $lStopFailQ = Stop-W11CatLegacyWatchers -InstallDir $legacyDir -ProcessQuery $qLegacyThrow -TimeoutMs 100 -StopAction { param($id) $script:lgStopCalls++ }
+    Check (((@($lStopFailQ.Failed) -join ' ') -match 'enumeration failed') -and (@($lStopFailQ.Stopped).Count -eq 0) -and ($script:lgStopCalls -eq 0)) 'legacy: enumeration failure blocks and stops nothing'
+    $lGateFailQ = Invoke-W11CatPreDeployLegacyWatcherStop -InstallDir $legacyDir -ProcessQuery $qLegacyThrow -TimeoutMs 100 -StopAction { param($id) $script:lgStopCalls++ }
+    Check (-not $lGateFailQ.Ok) 'legacy: pre-deploy gate blocks on enumeration failure'
+
+    # normal stop + confirmed exit
+    $script:lgAlive = $true
+    $script:lgStopCalls = 0
+    $qLegacyAlive = { param($f) if ($f -like 'ProcessId=*') { if ($script:lgAlive) { @($script:lgProc) } else { @() } } else { @($script:lgProc) } }
+    $lInfo = Get-W11CatLegacyWatcherInfo -InstallDir $legacyDir -ProcessQuery $qLegacyAlive
+    Check ($lInfo.EnumerationOk -and (@($lInfo.Confirmed).Count -eq 1) -and ([int]$lInfo.Confirmed[0].Pid -eq 666001)) 'legacy: matching watcher confirmed with pid + creation time'
+    $lStopOk = Stop-W11CatLegacyWatchers -InstallDir $legacyDir -ProcessQuery $qLegacyAlive -TimeoutMs 600 -StopAction { param($id) $script:lgStopCalls++; $script:lgAlive = $false }
+    Check (((@($lStopOk.Failed).Count -eq 0) -and (@($lStopOk.Stopped).Count -eq 1) -and ($lStopOk.Stopped[0].State -eq 'stopped') -and ($script:lgStopCalls -eq 1))) 'legacy: normal stop request followed by confirmed exit'
+    $script:lgAlive = $true
+    $script:lgStopCalls = 0
+    $lGateOk = Invoke-W11CatPreDeployLegacyWatcherStop -InstallDir $legacyDir -ProcessQuery $qLegacyAlive -TimeoutMs 600 -StopAction { param($id) $script:lgStopCalls++; $script:lgAlive = $false }
+    Check ($lGateOk.Ok -and (@($lGateOk.Stop.Stopped).Count -eq 1)) 'legacy: pre-deploy gate passes after confirmed stop'
+
+    # stop request fails
+    $script:lgAlive = $true
+    $script:lgStopCalls = 0
+    $lStopThrow = Stop-W11CatLegacyWatchers -InstallDir $legacyDir -ProcessQuery $qLegacyAlive -TimeoutMs 200 -StopAction { param($id) $script:lgStopCalls++; throw 'access denied' }
+    Check (((@($lStopThrow.Failed) -join ' ') -match 'stop request failed') -and (@($lStopThrow.Stopped).Count -eq 0) -and ($script:lgStopCalls -eq 1)) 'legacy: stop request failure is Failed, not counted as stopped'
+    Check (-not (Invoke-W11CatPreDeployLegacyWatcherStop -InstallDir $legacyDir -ProcessQuery $qLegacyAlive -TimeoutMs 200 -StopAction { param($id) throw 'access denied' }).Ok) 'legacy: pre-deploy gate blocks on stop request failure'
+
+    # process still alive at timeout
+    $script:lgAlive = $true
+    $script:lgStopCalls = 0
+    $lStopAlive = Stop-W11CatLegacyWatchers -InstallDir $legacyDir -ProcessQuery $qLegacyAlive -TimeoutMs 250 -StopAction { param($id) $script:lgStopCalls++ }
+    Check (((@($lStopAlive.Failed) -join ' ') -match 'still alive') -and (@($lStopAlive.Stopped).Count -eq 0) -and ($script:lgStopCalls -eq 1)) 'legacy: still alive at timeout reported Failed, not stopped'
+
+    # process query fails while confirming exit
+    $script:lgAlive = $true
+    $script:lgStopCalls = 0
+    $script:lgPidCalls = 0
+    $qLegacyPollFail = { param($f) if ($f -like 'ProcessId=*') { $script:lgPidCalls++; if ($script:lgPidCalls -ge 2) { throw 'legacy poll boom' }; @($script:lgProc) } else { @($script:lgProc) } }
+    $lStopPoll = Stop-W11CatLegacyWatchers -InstallDir $legacyDir -ProcessQuery $qLegacyPollFail -TimeoutMs 500 -StopAction { param($id) $script:lgStopCalls++ }
+    Check (((@($lStopPoll.Failed) -join ' ') -match 'cannot confirm exit|query failed') -and (@($lStopPoll.Stopped).Count -eq 0) -and ($script:lgStopCalls -eq 1)) 'legacy: exit-confirmation query failure reported Failed, not stopped'
+    $script:lgPidCalls = 0
+    $lGatePoll = Invoke-W11CatPreDeployLegacyWatcherStop -InstallDir $legacyDir -ProcessQuery $qLegacyPollFail -TimeoutMs 500 -StopAction { param($id) }
+    Check (-not $lGatePoll.Ok) 'legacy: pre-deploy gate blocks on exit-confirmation query failure'
+
+    # PID reuse: same PID but different creation time is not killed or reported as stopped
+    $script:lgStopCalls = 0
+    $qLegacyReused = { param($f) if ($f -like 'ProcessId=*') { @($script:lgProcReused) } else { @($script:lgProc) } }
+    $lStopReused = Stop-W11CatLegacyWatchers -InstallDir $legacyDir -ProcessQuery $qLegacyReused -TimeoutMs 200 -StopAction { param($id) $script:lgStopCalls++ }
+    Check (($script:lgStopCalls -eq 0) -and (@($lStopReused.Stopped).Count -eq 0) -and (@($lStopReused.Failed).Count -eq 0) -and (@($lStopReused.Skipped).Count -eq 1)) 'legacy: PID reuse (creation time mismatch) not stopped and not reported stopped'
+    $lGateReused = Invoke-W11CatPreDeployLegacyWatcherStop -InstallDir $legacyDir -ProcessQuery $qLegacyReused -TimeoutMs 200 -StopAction { param($id) $script:lgStopCalls++ }
+    Check ($lGateReused.Ok -and ($script:lgStopCalls -eq 0)) 'legacy: PID reuse treated as original exited, no kill'
+
+    # no matching legacy watcher: unrelated PowerShell process is not touched and install continues
+    $script:lgStopCalls = 0
+    $qLegacyUnrelated = { param($f) @([pscustomobject]@{ ProcessId = 666002; Name = 'powershell.exe'; CommandLine = 'powershell.exe -File C:\other\script.ps1'; CreationDate = [DateTime]::UtcNow; ExecutablePath = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' }) }
+    $lInfoNone = Get-W11CatLegacyWatcherInfo -InstallDir $legacyDir -ProcessQuery $qLegacyUnrelated
+    Check ($lInfoNone.EnumerationOk -and (@($lInfoNone.Confirmed).Count -eq 0)) 'legacy: unrelated PowerShell process not confirmed'
+    $lStopNone = Stop-W11CatLegacyWatchers -InstallDir $legacyDir -ProcessQuery $qLegacyUnrelated -TimeoutMs 100 -StopAction { param($id) $script:lgStopCalls++ }
+    Check (((@($lStopNone.Stopped).Count -eq 0) -and (@($lStopNone.Failed).Count -eq 0) -and ($script:lgStopCalls -eq 0))) 'legacy: no matching watcher -> nothing stopped, no failure'
+    Check ((Invoke-W11CatPreDeployLegacyWatcherStop -InstallDir $legacyDir -ProcessQuery $qLegacyUnrelated -TimeoutMs 100 -StopAction { param($id) $script:lgStopCalls++ }).Ok) 'legacy: no matching watcher -> pre-deploy gate allows continue'
+    $qLegacyEmpty = { param($f) @() }
+    $lStopEmpty = Stop-W11CatLegacyWatchers -InstallDir $legacyDir -ProcessQuery $qLegacyEmpty -TimeoutMs 100 -StopAction { param($id) $script:lgStopCalls++ }
+    Check (((@($lStopEmpty.Stopped).Count -eq 0) -and (@($lStopEmpty.Failed).Count -eq 0) -and ($script:lgStopCalls -eq 0))) 'legacy: empty enumeration -> nothing stopped, no failure'
+    $iLegacyGate = $installText.IndexOf('Invoke-W11CatPreDeployLegacyWatcherStop')
+    Check (($iLegacyGate -ge 0) -and ($iDeploy -gt $iLegacyGate) -and ($installText.Substring($iLegacyGate, $iDeploy - $iLegacyGate) -match 'throw')) 'legacy: install.ps1 aborts before file deploy when legacy stop gate fails'
+
     Write-Output ("INSTALL_TESTS pass=" + $script:pass + " fail=" + $script:fail)
 } finally {
     if ($watcherProc) { try { Stop-Process -Id $watcherProc.Id -Force -ErrorAction SilentlyContinue } catch {} }

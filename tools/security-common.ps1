@@ -863,6 +863,11 @@ function Get-W11CatTxManifestProblems {
 
 # Restores the state recorded BEFORE a transaction started. Idempotent: safe to call
 # again after a crash during the previous rollback because backups stay in old\.
+# Preflight validates EVERY record before touching any installed file:
+#  - backup exists  => its SHA-256 MUST equal the recorded preSha BEFORE copying;
+#                      a mismatch aborts the whole rollback with no target changes
+#  - backup missing => only acceptable when the current target already equals preSha
+#                      (nothing to restore); otherwise rollback fails
 function Invoke-W11CatTxRollback {
     param([Parameter(Mandatory)][string]$InstallDir, [Parameter(Mandatory)][string]$TxDir, [Parameter(Mandatory)]$State)
     $mp = Get-W11CatTxManifestProblems -State $State -TxDir $TxDir
@@ -870,9 +875,9 @@ function Invoke-W11CatTxRollback {
         $mf = @($mp.Problems | ForEach-Object { 'manifest invalid: ' + $_ })
         return [pscustomobject]@{ Ok = $false; Restored = @(); Removed = @(); Unchanged = @(); Failed = @($mf) }
     }
-    $restored = New-Object System.Collections.ArrayList
-    $removed = New-Object System.Collections.ArrayList
-    $unchanged = New-Object System.Collections.ArrayList
+    $planRestore = New-Object System.Collections.ArrayList
+    $planRemove = New-Object System.Collections.ArrayList
+    $planUnchanged = New-Object System.Collections.ArrayList
     $failed = New-Object System.Collections.ArrayList
     foreach ($f in @($mp.Records)) {
         $name = [string]$f.name
@@ -881,32 +886,59 @@ function Invoke-W11CatTxRollback {
         }
         $target = Join-Path $InstallDir $name
         $old = Join-Path (Join-Path $TxDir 'old') $name
+        $preSha = ([string]$f.preSha).ToLowerInvariant()
+        $newSha = ([string]$f.newSha).ToLowerInvariant()
         if ([bool]$f.existed) {
             if (Test-Path -LiteralPath $old -PathType Leaf) {
-                try {
-                    Copy-Item -LiteralPath $old -Destination $target -Force -ErrorAction Stop
-                    $h = Get-FileSha256Hex -Path $target
-                    if ($h -ne ([string]$f.preSha).ToLowerInvariant()) { [void]$failed.Add(($name + ': restored content hash mismatch')) }
-                    else { [void]$restored.Add($name) }
-                } catch { [void]$failed.Add(($name + ': restore failed: ' + $_.Exception.Message)) }
+                $backupSha = ''
+                try { $backupSha = Get-FileSha256Hex -Path $old }
+                catch { [void]$failed.Add(($name + ': cannot hash backup file: ' + $_.Exception.Message)); continue }
+                if ($backupSha -ne $preSha) {
+                    [void]$failed.Add(($name + ': backup content hash mismatch (expected ' + $preSha + ', actual ' + $backupSha + '), not copied'))
+                    continue
+                }
+                [void]$planRestore.Add([pscustomobject]@{ Name = $name; Old = $old; Target = $target; PreSha = $preSha })
             } elseif (Test-Path -LiteralPath $target -PathType Leaf) {
-                if ((Get-FileSha256Hex -Path $target) -eq ([string]$f.preSha).ToLowerInvariant()) { [void]$unchanged.Add($name) }
+                $targetSha = ''
+                try { $targetSha = Get-FileSha256Hex -Path $target }
+                catch { [void]$failed.Add(($name + ': cannot hash installed file: ' + $_.Exception.Message)); continue }
+                if ($targetSha -eq $preSha) { [void]$planUnchanged.Add($name) }
                 else { [void]$failed.Add(($name + ': backup missing and installed file differs from previous version')) }
             } else {
                 [void]$failed.Add(($name + ': backup missing and installed file missing'))
             }
         } else {
             if (Test-Path -LiteralPath $target -PathType Leaf) {
-                if ((Get-FileSha256Hex -Path $target) -eq ([string]$f.newSha).ToLowerInvariant()) {
-                    try { Remove-Item -LiteralPath $target -Force -ErrorAction Stop; [void]$removed.Add($name) }
-                    catch { [void]$failed.Add(($name + ': cannot remove newly deployed file: ' + $_.Exception.Message)) }
+                $targetSha = ''
+                try { $targetSha = Get-FileSha256Hex -Path $target }
+                catch { [void]$failed.Add(($name + ': cannot hash newly deployed file: ' + $_.Exception.Message)); continue }
+                if ($targetSha -eq $newSha) {
+                    [void]$planRemove.Add([pscustomobject]@{ Name = $name; Target = $target; NewSha = $newSha })
                 } else {
                     [void]$failed.Add(($name + ': new-only file exists with unexpected content, left in place'))
                 }
             }
         }
     }
-    return [pscustomobject]@{ Ok = ($failed.Count -eq 0); Restored = @($restored); Removed = @($removed); Unchanged = @($unchanged); Failed = @($failed) }
+    if ($failed.Count -gt 0) {
+        # Any preflight problem aborts before a single installed file is modified.
+        return [pscustomobject]@{ Ok = $false; Restored = @(); Removed = @(); Unchanged = @(); Failed = @($failed) }
+    }
+    $restored = New-Object System.Collections.ArrayList
+    $removed = New-Object System.Collections.ArrayList
+    foreach ($r in @($planRestore)) {
+        try {
+            Copy-Item -LiteralPath $r.Old -Destination $r.Target -Force -ErrorAction Stop
+            $h = Get-FileSha256Hex -Path $r.Target
+            if ($h -ne $r.PreSha) { [void]$failed.Add(($r.Name + ': restored content hash mismatch')) }
+            else { [void]$restored.Add($r.Name) }
+        } catch { [void]$failed.Add(($r.Name + ': restore failed: ' + $_.Exception.Message)) }
+    }
+    foreach ($r in @($planRemove)) {
+        try { Remove-Item -LiteralPath $r.Target -Force -ErrorAction Stop; [void]$removed.Add($r.Name) }
+        catch { [void]$failed.Add(($r.Name + ': cannot remove newly deployed file: ' + $_.Exception.Message)) }
+    }
+    return [pscustomobject]@{ Ok = ($failed.Count -eq 0); Restored = @($restored); Removed = @($removed); Unchanged = @($planUnchanged); Failed = @($failed) }
 }
 
 # True only when the CURRENT installed state is a complete, self-consistent w11cat
@@ -1444,9 +1476,9 @@ function Invoke-W11CatUninstallTxnGuard {
 # Returns 'same' | 'gone' | 'reused'. A PID reused by another process is 'reused'
 # (never stopped as if it were ours).
 function Get-W11CatProcessInstanceVerdict {
-    param($Process, [int]$ProcessId, $CreationUtc = $null, [string]$ExpectedExe = '')
+    param($Process, [int]$ProcessId, $CreationUtc = $null, [string]$ExpectedExe = '', [string]$ExpectedName = 'w11cat-watch.exe')
     if ($null -eq $Process) { return 'gone' }
-    if ([string]$Process.Name -ine 'w11cat-watch.exe') { return 'reused' }
+    if ([string]$Process.Name -ine $ExpectedName) { return 'reused' }
     if ($CreationUtc) {
         if (-not $Process.CreationDate) { return 'reused' }
         $cur = $Process.CreationDate.ToUniversalTime()
@@ -1461,11 +1493,11 @@ function Get-W11CatProcessInstanceVerdict {
 # reused PID is never mistaken for our watcher. Returns 'same' | 'gone' | 'reused' | 'unknown'.
 # 'unknown' means the process query failed: callers must NOT treat it as 'gone'.
 function Test-W11CatProcessInstance {
-    param([Parameter(Mandatory)][int]$ProcessId, $CreationUtc = $null, [string]$ExpectedExe = '', [scriptblock]$ProcessQuery = $null)
+    param([Parameter(Mandatory)][int]$ProcessId, $CreationUtc = $null, [string]$ExpectedExe = '', [string]$ExpectedName = 'w11cat-watch.exe', [scriptblock]$ProcessQuery = $null)
     $q = Invoke-W11CatProcessQuery -Filter ('ProcessId=' + $ProcessId) -ProcessQuery $ProcessQuery
     if (-not $q.Ok) { return 'unknown' }
     $p = @($q.Processes | Where-Object { $_.ProcessId -eq $ProcessId }) | Select-Object -First 1
-    return (Get-W11CatProcessInstanceVerdict -Process $p -ProcessId $ProcessId -CreationUtc $CreationUtc -ExpectedExe $ExpectedExe)
+    return (Get-W11CatProcessInstanceVerdict -Process $p -ProcessId $ProcessId -CreationUtc $CreationUtc -ExpectedExe $ExpectedExe -ExpectedName $ExpectedName)
 }
 
 # Stops only processes confirmed to belong to this install. Before stopping, each
@@ -1537,6 +1569,109 @@ function Invoke-W11CatPreDeployWatcherStop {
         [scriptblock]$ProcessQuery = $null
     )
     $stop = Stop-W11CatWatchers -InstallDir $InstallDir -TimeoutMs $TimeoutMs -StopAction $StopAction -ProcessQuery $ProcessQuery
+    $blocking = @($stop.Failed)
+    return [pscustomobject]@{ Ok = ($blocking.Count -eq 0); Blocking = @($blocking); Stop = $stop }
+}
+
+# Enumerates legacy PowerShell watcher processes (powershell.exe / pwsh.exe whose
+# CommandLine references THIS install's watch.ps1). Only confirmed matches are listed;
+# unrelated PowerShell processes are ignored. Creation time is recorded for PID-reuse
+# recheck. EnumerationOk=$false means the query itself failed.
+function Get-W11CatLegacyWatcherInfo {
+    param([Parameter(Mandatory)][string]$InstallDir, [scriptblock]$ProcessQuery = $null)
+    $watcherCmd = Join-Path $InstallDir 'watch.ps1'
+    $confirmed = New-Object System.Collections.ArrayList
+    $unconfirmed = New-Object System.Collections.ArrayList
+    $q = Invoke-W11CatProcessQuery -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ProcessQuery $ProcessQuery
+    if (-not $q.Ok) {
+        return [pscustomobject]@{ EnumerationOk = $false; Status = 'query-failed'; Error = $q.Error; Confirmed = @(); Unconfirmed = @() }
+    }
+    foreach ($p in @($q.Processes)) {
+        $name = [string]$p.Name
+        if ($name -ine 'powershell.exe' -and $name -ine 'pwsh.exe') { continue }
+        $cmd = [string]$p.CommandLine
+        if (-not $cmd) { continue }
+        if ($cmd -notlike '*watch.ps1*') { continue }
+        if ($cmd.IndexOf($watcherCmd, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+        $creation = $null
+        if ($p.CreationDate) {
+            try { $creation = $p.CreationDate.ToUniversalTime() } catch { $creation = $null }
+        }
+        if ($null -eq $creation) {
+            [void]$unconfirmed.Add([pscustomobject]@{ Pid = [int]$p.ProcessId; Reason = 'process creation time unavailable; not stopped' })
+            continue
+        }
+        [void]$confirmed.Add([pscustomobject]@{ Pid = [int]$p.ProcessId; Name = $name; Exe = [string]$p.ExecutablePath; CreationUtc = $creation; Evidence = 'commandline' })
+    }
+    return [pscustomobject]@{ EnumerationOk = $true; Status = 'ok'; Error = ''; Confirmed = @($confirmed); Unconfirmed = @($unconfirmed) }
+}
+
+# Stops only legacy PowerShell watchers confirmed to belong to this install. Before
+# stopping, each instance is re-verified (name + creation time) so a reused PID is not
+# killed; stop request failures are failures (never counted as stopped); exit is
+# confirmed by polling a successful query, and alive/unconfirmable at timeout is Failed.
+function Stop-W11CatLegacyWatchers {
+    param(
+        [Parameter(Mandatory)][string]$InstallDir,
+        [int]$TimeoutMs = 3000,
+        [scriptblock]$StopAction = $null,
+        [scriptblock]$ProcessQuery = $null
+    )
+    $info = Get-W11CatLegacyWatcherInfo -InstallDir $InstallDir -ProcessQuery $ProcessQuery
+    $stopped = New-Object System.Collections.ArrayList
+    $failed = New-Object System.Collections.ArrayList
+    $skipped = New-Object System.Collections.ArrayList
+    $pending = New-Object System.Collections.ArrayList
+    if (-not $info.EnumerationOk) {
+        [void]$failed.Add('process enumeration failed: ' + $info.Error)
+        return [pscustomobject]@{ Stopped = @(); Failed = @($failed); Skipped = @(); EnumerationOk = $false; Error = $info.Error }
+    }
+    if (-not $StopAction) { $StopAction = { param($id) Stop-Process -Id $id -Force -ErrorAction Stop } }
+    foreach ($u in @($info.Unconfirmed)) { [void]$failed.Add(($u.Pid.ToString() + ': ' + $u.Reason)) }
+    foreach ($c in @($info.Confirmed)) {
+        $chk = Test-W11CatProcessInstance -ProcessId $c.Pid -CreationUtc $c.CreationUtc -ExpectedExe '' -ExpectedName $c.Name -ProcessQuery $ProcessQuery
+        if ($chk -eq 'gone') { [void]$stopped.Add([pscustomobject]@{ Pid = $c.Pid; Evidence = $c.Evidence; State = 'already-exited' }); continue }
+        if ($chk -eq 'reused') { [void]$skipped.Add([pscustomobject]@{ Pid = $c.Pid; Exe = $c.Exe; Reason = 'pid now belongs to a different process instance (reused); not stopped' }); continue }
+        if ($chk -eq 'unknown') { [void]$failed.Add(($c.Pid.ToString() + ': cannot re-verify process identity (process query failed); not stopped')); continue }
+        try {
+            & $StopAction $c.Pid
+            [void]$pending.Add([pscustomobject]@{ Pid = $c.Pid; Name = $c.Name; CreationUtc = $c.CreationUtc; Exe = $c.Exe; Evidence = $c.Evidence })
+        } catch { [void]$failed.Add(($c.Pid.ToString() + ': stop request failed: ' + $_.Exception.Message)) }
+    }
+    $deadline = (Get-Date).AddMilliseconds($TimeoutMs)
+    foreach ($s in @($pending)) {
+        $exited = $false
+        $queryErr = ''
+        while ($true) {
+            $q = Invoke-W11CatProcessQuery -Filter ('ProcessId=' + $s.Pid) -ProcessQuery $ProcessQuery
+            if (-not $q.Ok) { $queryErr = $q.Error; break }
+            $cur = @($q.Processes | Where-Object { $_.ProcessId -eq $s.Pid }) | Select-Object -First 1
+            $verdict = Get-W11CatProcessInstanceVerdict -Process $cur -ProcessId $s.Pid -CreationUtc $s.CreationUtc -ExpectedExe '' -ExpectedName $s.Name
+            if ($verdict -eq 'gone' -or $verdict -eq 'reused') { $exited = $true; break }
+            if ((Get-Date) -ge $deadline) { break }
+            Start-Sleep -Milliseconds 100
+        }
+        if ($queryErr) {
+            [void]$failed.Add(($s.Pid.ToString() + ': cannot confirm exit because process query failed: ' + $queryErr))
+        } elseif ($exited) {
+            [void]$stopped.Add([pscustomobject]@{ Pid = $s.Pid; Evidence = $s.Evidence; State = 'stopped' })
+        } else {
+            [void]$failed.Add(($s.Pid.ToString() + ': still alive after ' + $TimeoutMs + 'ms wait'))
+        }
+    }
+    return [pscustomobject]@{ Stopped = @($stopped); Failed = @($failed); Skipped = @($skipped); EnumerationOk = $true; Error = '' }
+}
+
+# Pre-deployment gate for legacy PowerShell watchers: Ok=$false means the stop could not
+# be confirmed and the installer MUST abort before touching installed files.
+function Invoke-W11CatPreDeployLegacyWatcherStop {
+    param(
+        [Parameter(Mandatory)][string]$InstallDir,
+        [int]$TimeoutMs = 3000,
+        [scriptblock]$StopAction = $null,
+        [scriptblock]$ProcessQuery = $null
+    )
+    $stop = Stop-W11CatLegacyWatchers -InstallDir $InstallDir -TimeoutMs $TimeoutMs -StopAction $StopAction -ProcessQuery $ProcessQuery
     $blocking = @($stop.Failed)
     return [pscustomobject]@{ Ok = ($blocking.Count -eq 0); Blocking = @($blocking); Stop = $stop }
 }

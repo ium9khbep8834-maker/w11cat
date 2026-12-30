@@ -188,22 +188,24 @@ try {
         Write-InstallLog -Dir $installLogDir -Message ("kept unconfirmed w11cat-watch pid=" + $u.Pid + " reason=" + $u.Reason)
     }
     # 旧版 watch.ps1 由 PowerShell 拉起：按完整命令行里本安装 watch.ps1 路径确认归属；
-    # 进程查询失败时同样停止部署（不能把查询失败当成“没有旧 watcher”）。
-    $watcherCmd = Join-Path $InstallDir 'watch.ps1'
-    $legacyStopped = 0
-    $legacyProcs = @()
-    $legacyQueryError = ''
-    try {
-        $legacyProcs = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction Stop |
-            Where-Object { $_.CommandLine -and ($_.CommandLine -like '*watch.ps1*') -and ($_.CommandLine.IndexOf($watcherCmd, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) })
-    } catch {
-        $legacyQueryError = $_.Exception.Message
+    # 结束前复核 PID+创建时间避免 PID 复用误杀，停止请求失败不计数，停止后轮询确认退出；
+    # 枚举/复核/退出确认失败或超时仍存活时在文件部署前中止安装。
+    $lGate = Invoke-W11CatPreDeployLegacyWatcherStop -InstallDir $InstallDir
+    $lStop = $lGate.Stop
+    foreach ($s in @($lStop.Stopped)) {
+        Ok ("已结束旧版 PowerShell watcher 进程（pid=" + $s.Pid + "，依据 " + $s.Evidence + "）")
+        Write-InstallLog -Dir $installLogDir -Message ("stopped legacy watcher pid=" + $s.Pid + " evidence=" + $s.Evidence)
     }
-    if ($legacyQueryError) {
-        Write-InstallLog -Dir $installLogDir -Message ("install ABORTED: legacy watcher process query failed: " + $legacyQueryError)
-        throw ("无法确认旧版 PowerShell watcher 是否退出（进程查询失败），已停止文件部署：" + $legacyQueryError)
+    foreach ($sk in @($lStop.Skipped)) {
+        Write-InstallLog -Dir $installLogDir -Message ("legacy watcher skipped pid=" + $sk.Pid + " reason=" + $sk.Reason)
     }
-    foreach ($lp in @($legacyProcs)) { Stop-Process -Id $lp.ProcessId -Force -ErrorAction SilentlyContinue; $legacyStopped++ }
+    foreach ($f in @($lStop.Failed)) { Warn ("结束旧版 PowerShell watcher 失败：" + $f); Write-InstallLog -Dir $installLogDir -Message ("stop legacy watcher failed: " + $f) }
+    if (-not $lGate.Ok) {
+        $lMsg = "无法确认旧版 PowerShell watcher 已退出，已停止文件部署：" + (@($lGate.Blocking) -join '；')
+        Write-InstallLog -Dir $installLogDir -Message ("install ABORTED: legacy watcher stop not confirmed: " + (@($lGate.Blocking) -join ' | '))
+        throw $lMsg
+    }
+    $legacyStopped = @($lStop.Stopped).Count
     if ($legacyStopped -gt 0) { Ok ("已结束 " + $legacyStopped + " 个旧版 PowerShell watcher 进程") }
 
     # 只结束确实加载了 w11cat.dll 的开始菜单宿主（用于完成旧版本替换），不无条件结束系统进程

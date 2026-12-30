@@ -154,3 +154,61 @@
 - 新安装的 `install.json` 记录全部部署文件哈希（仍是 `product/version/installDir/installedAt/sourceCommit/artifacts` 结构，新增 artifacts 成员）；旧格式标记仍可被 `Test-InstallDirOwned` 与自洽校验识别，但旧格式残留目录若含脚本将因无哈希证据被保留而不自动删除。
 - `install.json` 损坏/截断/身份不匹配现在归为 `unknown`，会使 Committed 失配事务的自动判定变为阻塞错误并保留备份；不会删除用户数据。
 - 未修改阶段 2–6 范围：AppRegistry、CategoryModel、`w11cat.cpp`、下载体系、Release 策略与注入 ABI 均未改动。
+
+## 7. 最后一轮补充修复（P1/P2，2026-12-30 15:12）
+
+### 7.1 P1：回滚前验证备份文件哈希
+
+修改文件：`tools/security-common.ps1`（`Invoke-W11CatTxRollback`）。
+
+- 回滚改为“先全量预检、后修改”：对每条记录在触碰任何安装目标文件之前完成校验，任一预检失败即返回 `Ok=$false`，`Restored/Removed/Unchanged` 为空，安装目标文件一个都不改。
+- `existed=true` 且 `old/<name>` 存在：复制前先计算备份 SHA-256，必须等于记录中的 `preSha`；不符时记录 `backup content hash mismatch ... not copied`，禁止复制，保留事务目录与备份。
+- `existed=true` 且备份不存在：只有当前目标文件存在且 SHA-256 等于 `preSha` 时才记为 `Unchanged`；目标缺失记录 `backup missing and installed file missing`，目标内容不同记录 `backup missing and installed file differs from previous version`，均回滚失败并保留事务目录。
+- `existed=false` 的新增文件：目标存在且哈希等于 `newSha` 才计划删除；内容不符或哈希读取失败在预检阶段失败，不修改任何文件。
+- 仍保留复制后目标哈希复核作为附加校验，但复制前验证已作为强制前置步骤，不以后置校验替代。
+- `Committed` 路径不经过回滚，仍由 `Test-W11CatCommittedTransaction` 校验已部署文件与清单/备份一致性后决定清理，未破坏正常提交后的清理行为。
+
+新增测试（`tests/test_install.ps1` §16，每个场景同时跑 Recovery 与 Guard）：
+
+- 合法清单 + 备份内容与 `preSha` 不一致（目标为任意内容 / 目标等于 `newSha` / 另一阶段 Failed）→ 失败、目标哈希不变、备份字节不变、事务目录保留、错误含 `backup content hash mismatch`。
+- 备份正确 + 目标为新版本 → 回滚成功并恢复为 `preSha`，事务目录清理。
+- 备份缺失 + 目标已等于 `preSha`（Verifying）→ 成功按 `Unchanged` 处理并清理事务目录。
+- 备份缺失 + 目标为其他内容 / 目标不存在 → 失败、目标哈希不变、事务目录保留，错误分别匹配 `backup missing and installed file differs` / `backup missing and installed file missing`。
+
+### 7.2 P2：旧版 PowerShell watcher 停止后确认退出
+
+修改文件：`tools/security-common.ps1`、`tools/install.ps1`、`tests/test_install.ps1`。
+
+- 新增 `Get-W11CatLegacyWatcherInfo`：用可注入 `ProcessQuery` 枚举 `powershell.exe`/`pwsh.exe`，仅 CommandLine 含 `watch.ps1` 且包含当前安装目录 `watch.ps1` 路径的进程被确认；记录 PID、名称、创建时间；创建时间缺失的进程列入 `Unconfirmed` 不结束；查询失败返回 `EnumerationOk=false, Status=query-failed, Error`。
+- 新增 `Get-W11CatProcessInstanceVerdict`/`Test-W11CatProcessInstance` 的 `ExpectedName` 参数（默认仍为 `w11cat-watch.exe`）以复用于 PowerShell 进程；停止前按 PID + 名称 + 创建时间复核，PID 复用返回 `reused` 且不结束。
+- 新增 `Stop-W11CatLegacyWatchers` 与 `Invoke-W11CatPreDeployLegacyWatcherStop`：枚举/复核失败、停止请求抛错、停止后轮询查询失败、超时仍存活均进入 `Failed`；仅停止请求成功且轮询查询确认退出/PID 复用的进程进入 `Stopped`；未匹配或无关 PowerShell 进程不触碰；PID 复用记入 `Skipped` 不计已停止。
+- `tools/install.ps1` 第 5a 步删除原有 `Stop-Process` 静默忽略循环，改用 `Invoke-W11CatPreDeployLegacyWatcherStop`：`Failed`/阻断时记录日志并 `throw`，位于任何文件部署之前。
+
+新增测试（§17）：
+
+- 枚举 CIM 查询抛异常：信息 `EnumerationOk=false`，Stop 报 `Failed enumeration failed`、未调用停止动作，预部署闸门 `Ok=false`。
+- 正常停止并确认退出：确认 PID 与创建时间，停止动作调用 1 次，轮询后 `Stopped=1 (state=stopped)`、`Failed=0`，预部署闸门 `Ok=true`。
+- 停止请求失败（抛 `access denied`）：`Failed` 含 `stop request failed`、未计入 `Stopped`，预部署闸门 `Ok=false`。
+- 停止后仍存活：短超时轮询报 `still alive`，`Stopped=0`。
+- 退出确认期间 CIM 查询抛异常：报 `cannot confirm exit ... query failed`，`Stopped=0`，预部署闸门 `Ok=false`。
+- PID 创建时间不一致：停止动作未调用、`Stopped=0`、`Skipped=1`、`Failed=0`，不会被误杀。
+- 无匹配旧版 watcher（无关 PowerShell 命令 / 空枚举）：不停止任何进程、无失败，预部署闸门允许继续。
+- 静态校验 `install.ps1`：旧版 watcher 闸门调用位于 `Invoke-W11CatFileDeploy` 之前且二者之间存在中止分支（`throw`）。
+
+### 7.3 本轮完整验证结果
+
+- 构建：`tools/build_zig.ps1` → `ZIG_BUILD_OK`（DLL 792576 字节，SHA-256 `56d30945…607e92`）、`WATCH_BUILD_OK`（439808 字节）；DLL/watcher 二进制与注入 ABI 未变。
+- `tests/run_tests.ps1`：`UNIT_TESTS pass=250 fail=0`、`SECURITY_TESTS pass=43 fail=0`、`WATCHER_TESTS pass=4 fail=0`、`BOOTSTRAP_TESTS pass=6 fail=0`、`INSTALL_TESTS pass=341 fail=0`、`LIFECYCLE_TEST PASS cycles=3 immediate=1`、`ALL_TESTS_PASSED`（exit 0）。
+- `tools/verify_release.ps1`：`VERIFY_OK`（exit 0）。
+- 实机（非管理员）运行新版 `tools/install.ps1`，exit 0：结束本安装 watcher `pid=16736`，旧版 PowerShell watcher 检查（无匹配进程）正常通过，事务恢复 superseded 备份保留，部署成功并启动新 watcher `pid=13572`，宿主注入 1 个进程。
+
+### 7.4 当前环境无法实测的分支
+
+- 真实旧版 `powershell.exe ... watch.ps1` 进程的停止/超时/查询失败：通过可注入 `ProcessQuery` 与 `StopAction` 在离线测试中逐场景模拟；本机实机只验证了“无匹配旧版 watcher 正常继续”和安装器整体流程，未真实启动旧版脚本 watcher 进行 kill/超时实机测试。
+- 真实 CIM/WMI 服务故障：离线注入查询异常模拟，未停止系统 WMI 服务。
+- 真实磁盘损坏/断电导致备份哈希不符：离线构造损坏备份文件模拟，未做物理损坏/断电测试。
+- 真实权限拒绝停止旧版 PowerShell 进程：离线以停止动作抛异常模拟。
+
+### 7.5 范围确认
+
+本轮仅修改 `tools/security-common.ps1`、`tools/install.ps1`、`tests/test_install.ps1` 与本审查文档；未修改 `w11cat.cpp`、AppRegistry、CategoryModel、下载体系、Release 策略、DLL/watcher 二进制或注入 ABI。

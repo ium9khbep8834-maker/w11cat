@@ -35,7 +35,8 @@ $srcRoot = Join-Path $root 'src\w11cat'
 Invoke-Zig -ZigArgs @('c++', '-target', 'x86_64-windows-gnu', '-std=c++20', '-O2', '-I', $srcRoot,
     (Join-Path $root 'tests\unit_tests.cpp'),
     (Join-Path $srcRoot 'core\log.cpp'), (Join-Path $srcRoot 'platform\file_utils.cpp'),
-    (Join-Path $srcRoot 'model\json.cpp'), (Join-Path $srcRoot 'storage\config_store.cpp'),
+    (Join-Path $srcRoot 'model\json.cpp'), (Join-Path $srcRoot 'model\app_registry.cpp'),
+    (Join-Path $srcRoot 'model\category_model.cpp'), (Join-Path $srcRoot 'storage\config_store.cpp'),
     '-o', $unitExe)
 & $unitExe
 if ($LASTEXITCODE -ne 0) { throw 'unit_tests failed' }

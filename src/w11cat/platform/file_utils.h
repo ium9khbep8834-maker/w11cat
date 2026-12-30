@@ -7,6 +7,9 @@ std::string W2U8(std::wstring const& w);
 std::wstring U82W(std::string const& s);
 void TrimW(std::wstring& s);
 bool FileExistsW(std::wstring const& path);
+// Strict UTF-8 validation: rejects overlong forms, surrogates, > U+10FFFF,
+// truncated sequences and stray continuation bytes.
+bool IsValidUtf8(std::string const& s);
 
 // Validates and canonicalizes a local absolute path from untrusted/config input.
 // Returns empty string for relative/UNC/device/traversal/reserved/long paths.

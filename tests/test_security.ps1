@@ -52,7 +52,7 @@ try {
     Check ($null -eq (Resolve-SafeLocalPath -Path ('C:\dir\a' + [char]9 + 'b'))) 'control char path rejected'
 
     # ---- zip safety ----
-    Check (Test-ArchiveEntryNameSafe -Name 'w11cat-1.0.0/tools/install.ps1') 'zip entry valid'
+    Check (Test-ArchiveEntryNameSafe -Name 'w11cat-1.0.1/tools/install.ps1') 'zip entry valid'
     Check (-not (Test-ArchiveEntryNameSafe -Name '../evil.txt')) 'zip entry traversal rejected'
     Check (-not (Test-ArchiveEntryNameSafe -Name '/abs/evil.txt')) 'zip entry absolute rejected'
     Check (-not (Test-ArchiveEntryNameSafe -Name 'C:/evil.txt')) 'zip entry drive rejected'
@@ -60,12 +60,12 @@ try {
     Check (-not (Test-ArchiveEntryNameSafe -Name 'a/b/../c')) 'zip entry inner traversal rejected'
 
     $goodZip = Join-Path $tmp 'good.zip'
-    MakeTestZip -path $goodZip -entries @('w11cat-1.0.0/tools/install.ps1', 'w11cat-1.0.0/dist/w11cat.dll')
+    MakeTestZip -path $goodZip -entries @('w11cat-1.0.1/tools/install.ps1', 'w11cat-1.0.1/dist/w11cat.dll')
     $goodDest = Join-Path $tmp 'good_out'
     $info = Expand-SafeZipArchive -ZipPath $goodZip -DestDir $goodDest
-    Check ($info.EntryCount -eq 2 -and (Test-Path -LiteralPath (Join-Path $goodDest 'w11cat-1.0.0\tools\install.ps1'))) 'safe zip extraction works'
+    Check ($info.EntryCount -eq 2 -and (Test-Path -LiteralPath (Join-Path $goodDest 'w11cat-1.0.1\tools\install.ps1'))) 'safe zip extraction works'
 
-    foreach ($badEntry in @('../evil.txt', '/abs.txt', 'w11cat-1.0.0/../../evil.txt', 'foo\bar.txt', 'C:/evil.txt')) {
+    foreach ($badEntry in @('../evil.txt', '/abs.txt', 'w11cat-1.0.1/../../evil.txt', 'foo\bar.txt', 'C:/evil.txt')) {
         $bz = Join-Path $tmp ('bad_' + [Guid]::NewGuid().ToString('N') + '.zip')
         MakeTestZip -path $bz -entries @($badEntry)
         $rejected = $false

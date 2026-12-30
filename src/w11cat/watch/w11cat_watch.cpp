@@ -271,18 +271,47 @@ struct PendingCleanup {
     HANDLE th = nullptr;
     void* mem = nullptr;
     DWORD pid = 0;
+    ULONGLONG startKey = 0; // process creation time, protects against pid reuse
 };
 
 static std::vector<PendingCleanup> g_pendingCleanup;
 
-// Only runs when deferred remote-memory cleanup is provably safe:
-//  - thread signaled (WAIT_OBJECT_0)
-//  - target process exited (memory already gone; handles can close)
+// True only when the original target process (same pid AND same creation time)
+// is still running. A failed query is treated as "still alive" (conservative:
+// never free remote memory when we cannot prove the process is gone).
+static bool IsSameProcessAlive(DWORD pid, ULONGLONG startKey) {
+    if (pid == 0) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) {
+        DWORD e = GetLastError();
+        if (e == ERROR_INVALID_PARAMETER) return false; // process exited
+        return true; // access denied / transient failure: assume alive
+    }
+    bool alive = true;
+    DWORD code = 0;
+    if (GetExitCodeProcess(h, &code) && code != STILL_ACTIVE) alive = false;
+    if (alive) {
+        FILETIME c{}, e{}, k{}, u{};
+        if (GetProcessTimes(h, &c, &e, &k, &u)) {
+            ULONGLONG key = ((ULONGLONG)c.dwHighDateTime << 32) | c.dwLowDateTime;
+            if (startKey != 0 && key != startKey) alive = false; // pid reused by another process
+        }
+    }
+    CloseHandle(h);
+    return alive;
+}
+
+// Deferred remote-memory cleanup:
+//  - WAIT_OBJECT_0 and process alive: thread provably ended -> free remote memory, close handles.
+//  - target process gone: remote memory is gone with the process -> close handles, drop record.
+//  - WAIT_TIMEOUT / WAIT_FAILED / unexpected with process alive: retain handles and record for retry.
 static void CleanupDeferred(bool verbose) {
     for (size_t i = 0; i < g_pendingCleanup.size();) {
         PendingCleanup& p = g_pendingCleanup[i];
         DWORD w = WaitForSingleObject(p.th, 0);
-        if (w == WAIT_OBJECT_0) {
+        bool alive = IsSameProcessAlive(p.pid, p.startKey);
+        auto action = w11policy::DecidePendingCleanup(w, !alive);
+        if (action == w11policy::PendingCleanupAction::WaitFinished) {
             DWORD code = 0;
             BOOL got = GetExitCodeThread(p.th, &code);
             BOOL freed = VirtualFreeEx(p.hp, p.mem, 0, MEM_RELEASE);
@@ -290,13 +319,15 @@ static void CleanupDeferred(bool verbose) {
             CloseHandle(p.th);
             CloseHandle(p.hp);
             g_pendingCleanup.erase(g_pendingCleanup.begin() + (ptrdiff_t)i);
-        } else if (w == WAIT_FAILED) {
-            // Cannot prove thread finished; do NOT free remote memory.
-            if (verbose) LogLine(L"deferred cleanup pid=%lu wait failed err=%lu; remote memory not touched", p.pid, GetLastError());
+        } else if (action == w11policy::PendingCleanupAction::DropProcessGone) {
+            if (verbose) LogLine(L"deferred cleanup pid=%lu target process exited; remote memory released with process", p.pid);
             CloseHandle(p.th);
             CloseHandle(p.hp);
             g_pendingCleanup.erase(g_pendingCleanup.begin() + (ptrdiff_t)i);
         } else {
+            if (verbose && w == WAIT_FAILED) {
+                LogLine(L"deferred cleanup pid=%lu wait FAILED err=%lu; record retained (alive=1, remote memory not touched)", p.pid, GetLastError());
+            }
             ++i;
         }
     }
@@ -349,19 +380,20 @@ static bool Inject(DWORD pid, VerifiedDll& dll, std::wstring& res) {
         return false;
     }
 
+    ULONGLONG startKey = ProcStartKey(pid);
     DWORD wr = WaitForSingleObject(th, 15000);
     if (!w11policy::ShouldFreeRemoteMemoryAfterWait(wr)) {
+        // WAIT_TIMEOUT, WAIT_FAILED and unexpected results: cannot prove the remote
+        // thread ended. Never free remote memory here, and never drop the cleanup
+        // record: hand handles + memory to the deferred cleanup list for retry.
+        DWORD we = (wr == WAIT_FAILED) ? GetLastError() : 0;
+        g_pendingCleanup.push_back(PendingCleanup{hp, th, mem, pid, startKey});
         if (w11policy::IsWaitTimeout(wr)) {
-            // Thread may still be using the remote path buffer: do NOT free.
-            g_pendingCleanup.push_back(PendingCleanup{hp, th, mem, pid});
             res = L"WaitTimeout（线程仍在运行，远程参数内存保留待线程结束后清理）";
-            return false;
+        } else {
+            res = L"WaitForSingleObject " + (w11policy::IsWaitFailed(wr) ? (L"WAIT_FAILED err=" + std::to_wstring(we)) : (L"unexpected=" + std::to_wstring(wr))) +
+                  L"（无法确认线程结束，保留 PendingCleanup 记录，不释放远程内存）";
         }
-        // WAIT_FAILED / unexpected: cannot prove thread ended; do not free remote memory.
-        DWORD we = GetLastError();
-        CloseHandle(th);
-        CloseHandle(hp);
-        res = L"WaitForSingleObject err=" + std::to_wstring(we) + L"（未释放远程内存）";
         return false;
     }
 

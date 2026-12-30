@@ -1,4 +1,5 @@
 #include "platform/file_utils.h"
+#include <algorithm>
 #include <cwctype>
 #include <cstdio>
 
@@ -13,10 +14,10 @@ std::string W2U8(std::wstring const& w) {
 
 std::wstring U82W(std::string const& s) {
     if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(), (int)s.size(), nullptr, 0);
     if (n <= 0) return {};
     std::wstring w((size_t)n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), w.data(), n);
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(), (int)s.size(), w.data(), n);
     return w;
 }
 
@@ -30,6 +31,29 @@ void TrimW(std::wstring& s) {
 bool FileExistsW(std::wstring const& path) {
     DWORD a = GetFileAttributesW(path.c_str());
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+bool IsValidUtf8(std::string const& s) {
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) { i++; continue; }
+        size_t need = 0;
+        uint32_t cp = 0, minCp = 0;
+        if ((c & 0xE0) == 0xC0) { need = 1; cp = c & 0x1F; minCp = 0x80; }
+        else if ((c & 0xF0) == 0xE0) { need = 2; cp = c & 0x0F; minCp = 0x800; }
+        else if ((c & 0xF8) == 0xF0) { need = 3; cp = c & 0x07; minCp = 0x10000; }
+        else return false;
+        if (i + need >= n) return false;
+        for (size_t k = 1; k <= need; k++) {
+            unsigned char cc = (unsigned char)s[i + k];
+            if ((cc & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (cp < minCp || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+        i += need + 1;
+    }
+    return true;
 }
 
 std::wstring SafeLocalPath(std::wstring const& in, size_t maxLen) {
@@ -73,16 +97,28 @@ std::wstring BaseNameOf(std::wstring const& path) {
 
 bool WriteFileUtf8(std::wstring const& path, std::string const& data) {
     if (data.size() > 8 * 1024 * 1024) return false;
+    // Refuse to replace a reparse point / directory: MoveFileEx would otherwise
+    // operate on an unexpected target type.
+    DWORD existing = GetFileAttributesW(path.c_str());
+    if (existing != INVALID_FILE_ATTRIBUTES) {
+        if (existing & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    }
     wchar_t suffix[64];
     swprintf(suffix, 64, L".tmp.%lu.%llu", GetCurrentProcessId(), (unsigned long long)GetTickCount64());
     std::wstring tmp = path + suffix;
     HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
-    DWORD wr = 0;
-    BOOL ok = WriteFile(h, data.data(), (DWORD)data.size(), &wr, nullptr);
+    size_t writtenTotal = 0;
+    BOOL ok = TRUE;
+    while (writtenTotal < data.size()) {
+        DWORD chunk = (DWORD)std::min<size_t>(data.size() - writtenTotal, 1u << 20);
+        DWORD wr = 0;
+        if (!WriteFile(h, data.data() + writtenTotal, chunk, &wr, nullptr) || wr == 0) { ok = FALSE; break; }
+        writtenTotal += wr;
+    }
     if (ok) ok = FlushFileBuffers(h);
     BOOL closed = CloseHandle(h);
-    if (!ok || !closed || wr != data.size()) { DeleteFileW(tmp.c_str()); return false; }
+    if (!ok || !closed) { DeleteFileW(tmp.c_str()); return false; }
     if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         DeleteFileW(tmp.c_str());
         return false;
@@ -91,14 +127,31 @@ bool WriteFileUtf8(std::wstring const& path, std::string const& data) {
 }
 
 bool ReadFileUtf8(std::wstring const& path, std::string& out, size_t maxBytes) {
+    out.clear();
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER sz{};
-    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0 || (uint64_t)sz.QuadPart > maxBytes) { CloseHandle(h); return false; }
-    out.resize((size_t)sz.QuadPart);
-    DWORD rd = 0;
-    BOOL ok = out.empty() ? TRUE : ReadFile(h, out.data(), (DWORD)out.size(), &rd, nullptr);
+    bool ok = false;
+    BY_HANDLE_FILE_INFORMATION fi{};
+    if (GetFileInformationByHandle(h, &fi)) {
+        if (!(fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+            ULONGLONG sz = ((ULONGLONG)fi.nFileSizeHigh << 32) | fi.nFileSizeLow;
+            if (sz <= maxBytes && sz <= 8ULL * 1024ULL * 1024ULL) {
+                out.resize((size_t)sz);
+                size_t got = 0;
+                ok = true;
+                // Handle partial reads from filesystems/antivirus filters.
+                while (got < out.size()) {
+                    DWORD chunk = (DWORD)std::min<size_t>(out.size() - got, 1u << 20);
+                    DWORD rd = 0;
+                    if (!ReadFile(h, out.data() + got, chunk, &rd, nullptr)) { ok = false; break; }
+                    if (rd == 0) { ok = false; break; } // unexpected EOF (file shrank)
+                    got += rd;
+                }
+                if (ok && got != out.size()) ok = false;
+            }
+        }
+    }
     CloseHandle(h);
-    if (!ok || rd != out.size()) return false;
-    return true;
+    if (!ok) out.clear();
+    return ok;
 }

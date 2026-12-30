@@ -80,6 +80,7 @@ namespace wst = winrt::Windows::Storage;
 #include "model/json.h"
 #include "storage/config_store.h"
 #include "ui/image_loader.h"
+#include "runtime/lifecycle_core.h"
 
 // Rate-limited log for recoverable unknown exceptions (never fail silently,
 // but avoid flooding the log from per-frame visual-tree parsing).
@@ -97,6 +98,13 @@ static void LogUnknownException(int line) {
 
 static std::atomic<bool> g_dirty{false};
 static void SaveConfigLocked() {
+    if (g_configReadOnly) {
+        // A newer, unsupported config file exists on disk. Never overwrite it:
+        // in-memory edits stay for this session only, the file is preserved as-is.
+        Log(L"[cfg] config is read-only (newer schema on disk); changes kept in memory, file NOT overwritten");
+        g_dirty.store(true);
+        return;
+    }
     std::string data = SerializeConfigLocked();
     if (!WriteFileUtf8(g_cfgPath, data)) Log(L"[cfg] save FAILED path=%ls", g_cfgPath.c_str());
     g_dirty.store(true); // 配置变更：下一 tick 立即重放 ApplyPass + VisualPass
@@ -244,11 +252,17 @@ static wf::IAsyncOperation<wst::StorageFile> g_pendingPickOp{nullptr};
 static std::wstring g_lastSummary;
 
 // ============================================================ DLL 生命周期状态机
-enum class DllState : int { Unloaded = 0, Initializing = 1, Running = 2, Uninstalling = 3 };
+// 状态定义与纯决策函数见 runtime/lifecycle_core.h：
+//   Unloaded -> Initializing -> Running -> Stopping -> Stopped
+//                                     \-> Failed（可重试卸载；保留 worker 句柄与 Hook 状态）
+// 规则：WorkerThread 未退出 / Hook 回调未结束前绝不 MH_Uninitialize、绝不丢弃线程句柄；
+//       非 Unloaded/Stopped 状态拒绝重新初始化。
+using DllState = w11life::State;
 static std::atomic<int> g_state{ (int)DllState::Unloaded };
 static std::atomic<int> g_hookActive{ 0 };
 static HANDLE g_stopEvent = nullptr;
-static std::atomic<HANDLE> g_workerThread{ nullptr };
+static HANDLE g_workerThread = nullptr;   // 受 g_lifeMu 保护；线程仍存活时绝不 CloseHandle
+static DWORD g_workerThreadId = 0;
 static std::mutex g_lifeMu;
 static bool g_mhInitialized = false;
 static bool g_windowEventsInstalled = false;
@@ -1745,6 +1759,10 @@ static void ShowCardMenu(wux::FrameworkElement anchor, wf::Point const& pt, std:
 // 原生菜单是异步构建后再 ShowAt；若在 ContextRequested 处理器里同步 ShowAt，
 // 菜单弹出手感正常却拿不到交互焦点，因此统一走 Dispatcher 排队。
 static void PostUi(std::function<void()> fn) {
+    if ((DllState)g_state.load(std::memory_order_acquire) != DllState::Running) {
+        Log(L"[post] DLL is not running; UI task rejected");
+        return;
+    }
     try {
         auto disp = wux::Window::Current().Dispatcher();
         if (disp) {
@@ -2621,7 +2639,26 @@ static void StopUiResources() {
     StopUiResourcesOnThread();
 }
 
+static DWORD WINAPI WorkerMain();
 static DWORD WINAPI WorkerThread(LPVOID) {
+    try {
+        return WorkerMain();
+    } catch (winrt::hresult_error const& e) {
+        Log(L"[life] worker unhandled hresult 0x%08X", (unsigned)e.code().value);
+    } catch (...) {
+        Log(L"[life] worker unhandled exception");
+    }
+    // Unexpected worker exit: mark Failed so Initialize refuses re-init until a
+    // successful W11Cat_Uninstall cleans up hooks/UI resources.
+    int cur = g_state.load(std::memory_order_acquire);
+    if (cur == (int)DllState::Initializing || cur == (int)DllState::Running) {
+        int expected = cur;
+        g_state.compare_exchange_strong(expected, (int)DllState::Failed, std::memory_order_acq_rel);
+    }
+    return 1;
+}
+
+static DWORD WINAPI WorkerMain() {
     ResetRuntimeStateForInit();
     // 路径
     wchar_t buf[MAX_PATH];
@@ -2678,8 +2715,9 @@ static DWORD WINAPI WorkerThread(LPVOID) {
     if (settingsUnsafe) Log(L"[cfg] settings.json contains unsafe/invalid fields; defaults used for those fields");
     {
         std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
-        LoadConfigLocked();
-        Log(L"[cfg] loaded customs=%d renames=%d icons=%d appDest=%d", (int)g_cfg.customs.size(), (int)g_cfg.renames.size(), (int)g_cfg.icons.size(), (int)g_cfg.appDest.size());
+        ConfigLoadStatus loadStatus = LoadConfigLocked();
+        Log(L"[cfg] loaded status=%d readOnly=%d customs=%d renames=%d icons=%d appDest=%d",
+            (int)loadStatus, (int)g_configReadOnly, (int)g_cfg.customs.size(), (int)g_cfg.renames.size(), (int)g_cfg.icons.size(), (int)g_cfg.appDest.size());
     }
     for (int i = 0; i < 150 && !g_base; i++) {
         if (g_stopEvent && WaitForSingleObject(g_stopEvent, 0) == WAIT_OBJECT_0) break;
@@ -2732,13 +2770,21 @@ static DWORD WINAPI WorkerThread(LPVOID) {
 }
 
 static bool StartWorkerLocked() {
-    int st = g_state.load(std::memory_order_acquire);
-    if (st == (int)DllState::Running || st == (int)DllState::Initializing) return true;
-    if (st == (int)DllState::Uninstalling) return false;
-    HANDLE old = g_workerThread.exchange(nullptr);
-    if (old) {
-        if (WaitForSingleObject(old, 5000) == WAIT_OBJECT_0) CloseHandle(old);
-        else { g_workerThread.store(old); Log(L"[life] previous worker still alive; refuse re-init"); return false; }
+    DllState st = (DllState)g_state.load(std::memory_order_acquire);
+    if (st == DllState::Running || st == DllState::Initializing) return true;
+    if (!w11life::CanInitialize(st)) {
+        Log(L"[life] refuse re-init while previous worker/uninstall incomplete (state=%d)", (int)st);
+        return false;
+    }
+    if (g_workerThread) {
+        // Defensive: only discard a handle that is already signaled.
+        if (WaitForSingleObject(g_workerThread, 0) != WAIT_OBJECT_0) {
+            Log(L"[life] previous worker still alive; refuse re-init");
+            return false;
+        }
+        CloseHandle(g_workerThread);
+        g_workerThread = nullptr;
+        g_workerThreadId = 0;
     }
     if (!g_stopEvent) g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!g_stopEvent) return false;
@@ -2746,54 +2792,104 @@ static bool StartWorkerLocked() {
     g_state.store((int)DllState::Initializing, std::memory_order_release);
     HANDLE th = CreateThread(nullptr, 0, WorkerThread, nullptr, 0, nullptr);
     if (!th) { g_state.store((int)DllState::Unloaded, std::memory_order_release); return false; }
-    g_workerThread.store(th);
+    g_workerThread = th;
+    g_workerThreadId = GetThreadId(th);
     return true;
 }
 
 extern "C" __declspec(dllexport) BOOL W11Cat_Initialize() {
     std::lock_guard<std::mutex> lk(g_lifeMu);
     bool ok = StartWorkerLocked();
-    Log(L"[life] W11Cat_Initialize -> %d", ok ? 1 : 0);
+    Log(L"[life] W11Cat_Initialize -> %d (state=%d)", ok ? 1 : 0, g_state.load(std::memory_order_acquire));
     return ok ? TRUE : FALSE;
+}
+
+// Read-only lifecycle state accessor (values match w11life::State). Intended for
+// diagnostics/tests; does not expose any mutation capability.
+extern "C" __declspec(dllexport) int W11Cat_GetLifecycleState() {
+    return g_state.load(std::memory_order_acquire);
 }
 
 extern "C" __declspec(dllexport) void W11Cat_Uninstall() {
     std::lock_guard<std::mutex> lk(g_lifeMu);
-    int prev = g_state.exchange((int)DllState::Uninstalling, std::memory_order_acq_rel);
-    if (prev == (int)DllState::Uninstalling) return; // already uninstalling / incomplete cleanup, keep state
-    if (prev == (int)DllState::Unloaded) {
-        HANDLE th0 = g_workerThread.exchange(nullptr);
-        if (th0) { WaitForSingleObject(th0, 1000); CloseHandle(th0); }
+    DllState st = (DllState)g_state.load(std::memory_order_acquire);
+    if (st == DllState::Unloaded) {
+        if (g_workerThread) {
+            DWORD w = WaitForSingleObject(g_workerThread, 0);
+            if (w == WAIT_OBJECT_0) {
+                CloseHandle(g_workerThread);
+                g_workerThread = nullptr;
+                g_workerThreadId = 0;
+            } else {
+                Log(L"[life] uninstall (unloaded) sees live worker; refuse to drop handle");
+                g_state.store((int)DllState::Failed, std::memory_order_release);
+                return;
+            }
+        }
         CloseLogFile();
-        g_state.store((int)DllState::Unloaded, std::memory_order_release);
         return;
     }
-    Log(L"[life] W11Cat_Uninstall begin (state=%d)", prev);
+    if (st == DllState::Stopped) {
+        CloseLogFile(); // idempotent repeated call after a completed uninstall
+        return;
+    }
+    if (st == DllState::Running || st == DllState::Initializing) {
+        Log(L"[life] W11Cat_Uninstall begin (state=%d)", (int)st);
+    } else {
+        Log(L"[life] W11Cat_Uninstall retry (state=%d)", (int)st);
+    }
+    // 卸载顺序：
+    //  1) 置 Stopping（Hook 回调转为直接转发原函数，PostUi 拒绝新任务）
+    //  2) 发停止信号；禁用 Hook 入口；停止 UI 资源
+    //  3) 等待 worker 退出（超时/失败 -> Failed，保留线程句柄以便重试，绝不 CloseHandle）
+    //  4) 等待在途 Hook 回调全部退出
+    //  5) MH_Uninitialize，关闭日志，进入 Stopped
+    g_state.store((int)DllState::Stopping, std::memory_order_release);
     if (g_stopEvent) SetEvent(g_stopEvent);
-    StopUiResources();
     if (g_mhInitialized) MH_DisableHook(MH_ALL_HOOKS);
-    bool workerOk = true;
-    HANDLE th = g_workerThread.exchange(nullptr);
-    if (th) {
-        DWORD w = WaitForSingleObject(th, 15000);
-        if (w == WAIT_OBJECT_0) { Log(L"[life] worker stopped"); CloseHandle(th); }
-        else { workerOk = false; Log(L"[life] worker stop TIMEOUT wait=%lu", w); CloseHandle(th); }
+    StopUiResources();
+    if (g_workerThread) {
+        if (g_workerThreadId == GetCurrentThreadId()) {
+            // Calling uninstall from inside the worker cannot join itself; keep handle.
+            g_state.store((int)DllState::Failed, std::memory_order_release);
+            Log(L"[life] uninstall called on worker thread; cannot join, state=Failed");
+            return;
+        }
+        DWORD w = WaitForSingleObject(g_workerThread, 15000);
+        if (w == WAIT_OBJECT_0) {
+            CloseHandle(g_workerThread);
+            g_workerThread = nullptr;
+            g_workerThreadId = 0;
+            Log(L"[life] worker stopped");
+        } else {
+            // Never close a handle to a thread that may still be running, and keep
+            // the record so a repeated W11Cat_Uninstall can retry the join.
+            g_state.store((int)DllState::Failed, std::memory_order_release);
+            Log(L"[life] worker stop %ls wait=%lu; thread handle retained for retry (DLL must remain loaded)",
+                w == WAIT_TIMEOUT ? L"TIMEOUT" : (w == WAIT_FAILED ? L"WAIT_FAILED" : L"UNEXPECTED"), w);
+            return;
+        }
     }
     for (int i = 0; i < 500 && g_hookActive.load(std::memory_order_acquire) > 0; i++) Sleep(10);
-    bool hooksOk = (g_hookActive.load(std::memory_order_acquire) == 0);
-    if (!hooksOk) Log(L"[life] hook callbacks still active=%d; refuse MH_Uninitialize", (int)g_hookActive.load());
-    if (!workerOk || !hooksOk) {
-        Log(L"[life] uninstall incomplete workerOk=%d hooksOk=%d (DLL must remain loaded)", (int)workerOk, (int)hooksOk);
+    int active = g_hookActive.load(std::memory_order_acquire);
+    if (active > 0) {
+        g_state.store((int)DllState::Failed, std::memory_order_release);
+        Log(L"[life] hook callbacks still active=%d; refuse MH_Uninitialize, retry required", active);
         return;
     }
     if (g_mhInitialized) {
         int rc = (int)MH_Uninitialize();
+        if (rc != 0) {
+            g_state.store((int)DllState::Failed, std::memory_order_release);
+            Log(L"[life] MH_Uninitialize=%d failed; retry required", rc);
+            return;
+        }
         g_mhInitialized = false;
-        Log(L"[life] MH_Uninitialize=%d", rc);
+        Log(L"[life] MH_Uninitialize=0");
     }
-    g_state.store((int)DllState::Unloaded, std::memory_order_release);
-    Log(L"[life] uninstall done");
+    Log(L"[life] uninstall done (state=Stopped)");
     CloseLogFile();
+    g_state.store((int)DllState::Stopped, std::memory_order_release);
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {

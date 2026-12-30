@@ -434,6 +434,14 @@ public static class W11CatInjector {
     const uint TH32CS_SNAPMODULE = 0x00000008;
     const uint TH32CS_SNAPMODULE32 = 0x00000010;
     const int ERROR_BAD_LENGTH = 24;
+    const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    const uint STILL_ACTIVE = 259;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct FILETIME {
+        public uint dwLowDateTime;
+        public uint dwHighDateTime;
+    }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     struct MODULEENTRY32W {
@@ -475,21 +483,70 @@ public static class W11CatInjector {
     static extern bool Module32FirstW(IntPtr snap, ref MODULEENTRY32W me);
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     static extern bool Module32NextW(IntPtr snap, ref MODULEENTRY32W me);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetExitCodeProcess(IntPtr h, out uint code);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetProcessTimes(IntPtr h, out FILETIME creation, out FILETIME exit, out FILETIME kernel, out FILETIME user);
 
     class Pending {
         public IntPtr hp;
         public IntPtr th;
         public IntPtr mem;
         public uint pid;
+        public ulong startKey;
     }
     static readonly List<Pending> pending = new List<Pending>();
 
+    static ulong ProcStartKey(uint pid) {
+        if (pid == 0) return 0;
+        IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (h == IntPtr.Zero) return 0;
+        try {
+            FILETIME c, e, k, u;
+            if (!GetProcessTimes(h, out c, out e, out k, out u)) return 0;
+            return ((ulong)c.dwHighDateTime << 32) | c.dwLowDateTime;
+        } finally { CloseHandle(h); }
+    }
+
+    // Returns false only when the original target process is provably gone
+    // (exited or pid reused by another process). Query failures are treated as
+    // "still alive" so remote memory is never freed without proof.
+    static bool IsSameProcessAlive(uint pid, ulong startKey) {
+        if (pid == 0) return false;
+        IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (h == IntPtr.Zero) {
+            int err = Marshal.GetLastWin32Error();
+            if (err == 87) return false;
+            return true;
+        }
+        try {
+            uint code;
+            if (GetExitCodeProcess(h, out code) && code != STILL_ACTIVE) return false;
+            FILETIME c, e, k, u;
+            if (startKey != 0 && GetProcessTimes(h, out c, out e, out k, out u)) {
+                ulong key = ((ulong)c.dwHighDateTime << 32) | c.dwLowDateTime;
+                if (key != startKey) return false;
+            }
+            return true;
+        } finally { CloseHandle(h); }
+    }
+
+    // Parity with C++ watcher CleanupDeferred:
+    //  - process gone: drop record + handles (remote memory died with process)
+    //  - WAIT_OBJECT_0: thread provably finished -> free remote memory, close handles
+    //  - WAIT_TIMEOUT / WAIT_FAILED / unexpected while process alive: retain record for retry
     public static string CleanupPending() {
         int cleaned = 0;
+        int retained = 0;
         for (int i = 0; i < pending.Count; ) {
             Pending p = pending[i];
             uint w = WaitForSingleObject(p.th, 0);
-            if (w == WAIT_OBJECT_0) {
+            if (!IsSameProcessAlive(p.pid, p.startKey)) {
+                CloseHandle(p.th);
+                CloseHandle(p.hp);
+                pending.RemoveAt(i);
+                cleaned++;
+            } else if (w == WAIT_OBJECT_0) {
                 uint code;
                 GetExitCodeThread(p.th, out code);
                 VirtualFreeEx(p.hp, p.mem, UIntPtr.Zero, MEM_RELEASE);
@@ -497,16 +554,12 @@ public static class W11CatInjector {
                 CloseHandle(p.hp);
                 pending.RemoveAt(i);
                 cleaned++;
-            } else if (w == WAIT_FAILED) {
-                CloseHandle(p.th);
-                CloseHandle(p.hp);
-                pending.RemoveAt(i);
-                cleaned++;
             } else {
+                retained++;
                 i++;
             }
         }
-        return "pending=" + pending.Count + " cleaned=" + cleaned;
+        return "pending=" + pending.Count + " cleaned=" + cleaned + " retained=" + retained;
     }
 
     public static int PendingCount() { return pending.Count; }
@@ -581,8 +634,10 @@ public static class W11CatInjector {
                 uint tid;
                 th = CreateRemoteThread(hp, IntPtr.Zero, UIntPtr.Zero, loadLib, mem, 0, out tid);
                 if (th == IntPtr.Zero) return "ERR:CreateRemoteThread err=" + Marshal.GetLastWin32Error();
+                ulong startKey = ProcStartKey(pid);
 
                 uint wr = WaitForSingleObject(th, 15000);
+                uint waitErr = (wr == WAIT_FAILED) ? (uint)Marshal.GetLastWin32Error() : 0;
                 if (wr == WAIT_OBJECT_0) {
                     uint code;
                     bool got = GetExitCodeThread(th, out code);
@@ -596,16 +651,17 @@ public static class W11CatInjector {
                     if (!loaded) return "ERR:ModuleNotLoaded LoadLibraryW=0x" + code.ToString("X") + " but module not found in target";
                     return "OK 0x" + code.ToString("X") + (freed ? "" : " (warn: VirtualFreeEx failed)");
                 }
+                // WAIT_TIMEOUT / WAIT_FAILED / unexpected: cannot prove the remote thread
+                // ended. Never free remote memory and never drop the cleanup record:
+                // move ownership to the deferred cleanup list (with process-start key).
+                Pending p = new Pending();
+                p.hp = hp; p.th = th; p.mem = mem; p.pid = pid; p.startKey = startKey;
+                pending.Add(p);
+                hp = IntPtr.Zero; th = IntPtr.Zero; mem = IntPtr.Zero; // ownership moved to deferred cleanup
                 if (wr == WAIT_TIMEOUT) {
-                    Pending p = new Pending();
-                    p.hp = hp; p.th = th; p.mem = mem; p.pid = pid;
-                    pending.Add(p);
-                    hp = IntPtr.Zero; th = IntPtr.Zero; mem = IntPtr.Zero; // ownership moved to deferred cleanup
                     return "ERR:WaitTimeout thread still running; remote memory retained for deferred cleanup";
                 }
-                // WAIT_FAILED: cannot prove thread finished; never free remote memory.
-                mem = IntPtr.Zero;
-                return "ERR:WaitFailed err=" + Marshal.GetLastWin32Error() + " (remote memory intentionally not freed)";
+                return "ERR:WaitFailed wait=" + wr + " err=" + waitErr + "; remote memory retained for deferred cleanup";
             } finally {
                 if (th != IntPtr.Zero) CloseHandle(th);
                 if (mem != IntPtr.Zero && hp != IntPtr.Zero) VirtualFreeEx(hp, mem, UIntPtr.Zero, MEM_RELEASE);

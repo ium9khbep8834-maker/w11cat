@@ -8,12 +8,15 @@
 #include <vector>
 
 #include "model/json.h"
+#include "model/app_registry.h"
+#include "model/category_model.h"
 #include "platform/file_utils.h"
 #include "storage/config_store.h"
 #include "image_limits.h"
 #include "watch/sha256.h"
 #include "watch/inject_policy.h"
 #include "rva_table.h"
+#include "runtime/lifecycle_core.h"
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -68,6 +71,51 @@ static void TestJson() {
     CHECK(esc == "a\\\"b\\\\c\\n\\u0001", "json escape");
 }
 
+static void TestJsonStrict() {
+    JVal v;
+    // Valid numbers per RFC 8259
+    CHECK(JParseDocument("0", v) && v.t == JVal::T::Num && v.n == 0.0, "json number 0");
+    CHECK(JParseDocument("-0", v) && v.t == JVal::T::Num, "json number -0");
+    CHECK(JParseDocument("1.5e-3", v) && v.t == JVal::T::Num && v.n == 0.0015, "json number exponent");
+    CHECK(JParseDocument("-12.75E+2", v) && v.t == JVal::T::Num && v.n == -1275.0, "json number negative exponent");
+    CHECK(JParseDocument("{\"a\":1234567890}", v) && v.get("a") && v.get("a")->n == 1234567890.0, "json number in object");
+
+    // Invalid numbers: NaN/Infinity, signs, leading zeros, dots, exponents, overflow
+    char const* badNums[] = {
+        "NaN", "Infinity", "-Infinity", "nan", "inf",
+        "+1", "01", "-01", "00", ".5", "-.5", "1.", "1.e2", "1e", "1e+", "1e-", "1e2.5",
+        "--1", "-", "+", "0x10", "1_000", "1e400", "-1e400", "1e999999", "1.7976931348623159e308"
+    };
+    CHECK(JParseDocument("1e308", v) && v.t == JVal::T::Num, "json large finite number accepted");
+    for (auto* n : badNums) {
+        JVal b;
+        std::string doc = n;
+        CHECK(!JParseDocument(doc, b), (std::string("json invalid number rejected: ") + n).c_str());
+        CHECK(!JParseDocument(std::string("[") + n + "]", b), (std::string("json invalid number in array rejected: ") + n).c_str());
+    }
+
+    // Duplicate keys rejected
+    JVal b;
+    CHECK(!JParseDocument("{\"a\":1,\"a\":2}", b), "json duplicate key rejected");
+    CHECK(!JParseDocument("{\"a\":1,\"b\":{\"x\":1,\"x\":2}}", b), "json duplicate nested key rejected");
+    CHECK(JParseDocument("{\"a\":1,\"b\":2}", b) && b.o.size() == 2, "json distinct keys accepted");
+
+    // Invalid UTF-8 / surrogate handling
+    CHECK(!JParseDocument(std::string("\"") + "\xFF" + "\"", b), "json invalid utf8 0xFF rejected");
+    CHECK(!JParseDocument(std::string("\"") + "\xC0\xAF" + "\"", b), "json overlong utf8 rejected");
+    CHECK(!JParseDocument(std::string("\"") + "\xE0\x80\xAF" + "\"", b), "json overlong 3-byte utf8 rejected");
+    CHECK(!JParseDocument(std::string("\"") + "\xED\xA0\x80" + "\"", b), "json raw utf8 surrogate rejected");
+    CHECK(!JParseDocument(std::string("\"") + "\xC2" + "\"", b), "json truncated utf8 rejected");
+    CHECK(!JParseDocument("\"\\uD800\"", b), "json lone high surrogate escape rejected");
+    CHECK(!JParseDocument("\"\\uDC00\"", b), "json lone low surrogate escape rejected");
+    CHECK(!JParseDocument("\"\\uD800\\u0041\"", b), "json high surrogate followed by non-low rejected");
+    CHECK(!JParseDocument("\"\\u12G4\"", b), "json malformed unicode escape rejected");
+    CHECK(!JParseDocument("\"\\uD800\\uD800\"", b), "json double high surrogate rejected");
+    CHECK(JParseDocument("\"\\uD83D\\uDE00\"", b) && b.t == JVal::T::Str && b.s.size() == 4, "json valid surrogate pair accepted");
+    CHECK(!IsValidUtf8("\xF4\x90\x80\x80"), "utf8 > U+10FFFF rejected");
+    CHECK(IsValidUtf8("ok\xE4\xB8\xAD\xF0\x9F\x98\x80"), "utf8 valid mixed accepted");
+}
+
 static void TestFileUtils() {
     std::wstring safe = SafeLocalPath(L"C:\\Windows\\win.ini", 1024);
     CHECK(!safe.empty() && _wcsicmp(safe.c_str(), L"C:\\Windows\\win.ini") == 0, "path valid absolute");
@@ -100,6 +148,7 @@ static void TestFileUtils() {
 static void TestConfig() {
     std::wstring cf = TempFile(L"config.json");
     g_cfgPath = cf;
+    DeleteFileW(cf.c_str());
     std::string legacy =
         "{\n  \"version\": 1,\n  \"customs\": [{\"id\":\"c1\",\"name\":\"MyCat\",\"apps\":[\"AppA\",\"AppB\"]}],\n"
         "  \"renames\": {\"cat:1\":\"Renamed\"},\n"
@@ -146,6 +195,240 @@ static void TestConfig() {
     g_cfgPath.clear();
 }
 
+// Schema versioning: v1 migrates in memory, corrupt files are backed up, and a
+// newer-than-supported version puts the store into read-only mode without
+// touching the original file.
+static void TestConfigStatuses() {
+    std::wstring cf = TempFile(L"status.json");
+    g_cfgPath = cf;
+    DeleteFileW(cf.c_str());
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+        CHECK(LoadConfigLocked() == ConfigLoadStatus::Missing, "status: missing file -> Missing");
+        CHECK(!g_configReadOnly, "status: missing file not read-only");
+    }
+    WriteFileUtf8(cf, "{\"version\": 2, \"renames\": {\"cat:1\": \"V2\"}}");
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+        CHECK(LoadConfigLocked() == ConfigLoadStatus::Loaded, "status: current version -> Loaded");
+        CHECK(g_cfg.renames[L"cat:1"] == L"V2", "status: v2 config value loaded");
+        CHECK(!g_configReadOnly, "status: v2 config writable");
+        CHECK(SerializeConfigLocked().find("\"version\": 2") != std::string::npos, "status: v2 serialized as version 2");
+    }
+    WriteFileUtf8(cf, "{\"version\": 1, \"renames\": {\"cat:1\": \"Legacy\"}}");
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+        CHECK(LoadConfigLocked() == ConfigLoadStatus::Migrated, "status: v1 -> Migrated");
+        CHECK(g_cfg.renames[L"cat:1"] == L"Legacy", "status: v1 value loaded");
+        CHECK(!g_configReadOnly, "status: migrated config writable");
+    }
+    WriteFileUtf8(cf, "{ broken");
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+        CHECK(LoadConfigLocked() == ConfigLoadStatus::RecoveredCorrupt, "status: corrupt -> RecoveredCorrupt");
+        CHECK(g_cfg.renames.empty(), "status: corrupt defaults");
+        CHECK(FileExistsW(cf + L".corrupt.bak"), "status: corrupt config backed up");
+    }
+    std::string future = "{\"version\": 99, \"renames\": {\"cat:1\": \"Future\"}}";
+    WriteFileUtf8(cf, future);
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+        CHECK(LoadConfigLocked() == ConfigLoadStatus::UnsupportedVersion, "status: future version -> UnsupportedVersion");
+        CHECK(g_configReadOnly, "status: future version is read-only");
+        CHECK(g_cfg.renames.empty(), "status: future version uses defaults in memory");
+        std::string onDisk;
+        CHECK(ReadFileUtf8(cf, onDisk, 4096) && onDisk == future, "status: future version file preserved byte-for-byte");
+        CHECK(FileExistsW(cf + L".v99.bak"), "status: future version backup copy created");
+    }
+    DeleteFileW((cf + L".corrupt.bak").c_str());
+    DeleteFileW((cf + L".v99.bak").c_str());
+    DeleteFileW(cf.c_str());
+    g_cfgPath.clear();
+    g_configReadOnly = false;
+}
+
+static void TestAppRegistry() {
+    AppRegistry reg;
+    AppSnapshot s1;
+    s1.apps = { {L"Alpha", 1, 0x100}, {L"Beta", 1, 0x200}, {L"Gamma", 2, 0x300} };
+    RegistryUpdate u1 = reg.Update(s1);
+    CHECK(u1.liveOrder.size() == 3 && u1.observationIds.size() == 3, "registry: first snapshot live count");
+    CHECK(u1.anyChange, "registry: first snapshot changed");
+    CHECK(reg.PresentCount() == 3, "registry: present count 3");
+    std::vector<AppId> ids1 = u1.observationIds;
+
+    RegistryUpdate u2 = reg.Update(s1);
+    CHECK(!u2.anyChange, "registry: identical snapshot -> no change");
+    CHECK(u2.observationIds == ids1, "registry: identical snapshot keeps ids");
+
+    // VM object rebuilt (new vmKey), same name + native category -> same AppId.
+    AppSnapshot s2;
+    s2.apps = { {L"Alpha", 1, 0x900}, {L"Beta", 1, 0x901}, {L"Gamma", 2, 0x902} };
+    RegistryUpdate u3 = reg.Update(s2);
+    CHECK(u3.observationIds == ids1, "registry: VM rebuild keeps ids by name+native category");
+    CHECK(!u3.anyChange, "registry: VM rebuild only -> no semantic change");
+
+    // Same VM object renamed -> same AppId, rename reported.
+    AppSnapshot s3;
+    s3.apps = { {L"Alpha2", 1, 0x900}, {L"Beta", 1, 0x901}, {L"Gamma", 2, 0x902} };
+    RegistryUpdate u4 = reg.Update(s3);
+    CHECK(u4.observationIds[0] == ids1[0], "registry: rename keeps id via vmKey");
+    CHECK(u4.renamed.size() == 1 && u4.renamed[0].first == L"Alpha" && u4.renamed[0].second == L"Alpha2", "registry: rename reported");
+    CHECK(reg.FindById(ids1[0]) && reg.FindById(ids1[0])->name == L"Alpha2", "registry: renamed entry updated");
+
+    // App moves between native categories with a fresh VM -> same AppId via name.
+    AppSnapshot s4;
+    s4.apps = { {L"Alpha2", 1, 0xA00}, {L"Beta", 1, 0xA01}, {L"Gamma", 3, 0xA02} };
+    RegistryUpdate u5 = reg.Update(s4);
+    CHECK(u5.observationIds[2] == ids1[2], "registry: native category move keeps id by name");
+    CHECK(reg.FindById(ids1[2]) && reg.FindById(ids1[2])->nativeCat == 3, "registry: native category updated");
+
+    // Duplicate display names are never collapsed.
+    AppRegistry dup;
+    AppSnapshot sd;
+    sd.apps = { {L"Dup", 1, 0xB01}, {L"Dup", 1, 0xB02} };
+    RegistryUpdate ud = dup.Update(sd);
+    CHECK(ud.observationIds.size() == 2 && ud.observationIds[0] != ud.observationIds[1], "registry: duplicate names get distinct ids");
+    CHECK(dup.FindAllByName(L"Dup").size() == 2, "registry: FindAllByName returns both duplicates");
+    CHECK(dup.FindByNameFirst(L"Dup") != nullptr, "registry: FindByNameFirst returns one");
+
+    // Removal: absent for kPruneAfterGenerations snapshots, then pruned.
+    AppRegistry pr;
+    pr.Update(s1);
+    AppSnapshot sNoGamma;
+    sNoGamma.apps = { {L"Alpha", 1, 0x100}, {L"Beta", 1, 0x200} };
+    for (int i = 0; i < AppRegistry::kPruneAfterGenerations - 1; i++) {
+        RegistryUpdate ur = pr.Update(sNoGamma);
+        CHECK(ur.liveOrder.size() == 2 && ur.removedNames.empty(), "registry: absent app retained before prune threshold");
+        CHECK(pr.PresentCount() == 2, "registry: absent app not present");
+    }
+    RegistryUpdate last = pr.Update(sNoGamma);
+    CHECK(last.removedNames.size() == 1 && last.removedNames[0] == L"Gamma", "registry: pruned after threshold");
+    CHECK(pr.FindByNameFirst(L"Gamma") == nullptr, "registry: pruned entry gone");
+    pr.Clear();
+    CHECK(pr.PresentCount() == 0 && pr.PresentOrder().empty(), "registry: Clear empties state");
+}
+
+static AppRegistry MakeRegistry(std::vector<AppObservation> const& apps) {
+    AppRegistry reg;
+    AppSnapshot s;
+    s.apps = apps;
+    reg.Update(s);
+    return reg;
+}
+
+static void TestCategoryModel() {
+    Config cfg;
+    ConfigCreateCustom(cfg, L"c1", L"MyCat");
+    CustomCategory& c1 = cfg.customs.back();
+    c1.apps = { L"AppB", L"AppA" };
+    cfg.appDest[L"AppC"] = L"none";
+    cfg.renames[L"cat:2"] = L"Renamed2";
+    cfg.icons[L"custom:c1"] = { L"", L"\uE721" };
+
+    AppRegistry reg = MakeRegistry({ {L"AppA", 1, 0x11}, {L"AppB", 1, 0x12}, {L"AppC", 2, 0x13}, {L"AppD", 2, 0x14}, {L"Loose", -1, 0x15} });
+    std::vector<AppEntry const*> entries = reg.PresentEntries();
+    CHECK(entries.size() == 5, "model: registry has five apps");
+
+    AppEntry const* eA = reg.FindByNameFirst(L"AppA");
+    AppEntry const* eC = reg.FindByNameFirst(L"AppC");
+    AppEntry const* eD = reg.FindByNameFirst(L"AppD");
+    AppEntry const* eLoose = reg.FindByNameFirst(L"Loose");
+    CHECK(eA && EffectiveDestKey(cfg, *eA) == L"custom:c1", "model: custom membership wins over native");
+    CHECK(eC && EffectiveDestKey(cfg, *eC) == L"none", "model: appDest none hides app");
+    CHECK(eD && EffectiveDestKey(cfg, *eD) == L"cat:2", "model: default destination is native category");
+    CHECK(eLoose && EffectiveDestKey(cfg, *eLoose).empty(), "model: app without native category has no destination");
+    CHECK(EffectiveDestByName(cfg, reg, L"AppA") == L"custom:c1", "model: dest by name via registry");
+    CHECK(EffectiveDestByName(cfg, reg, L"Unknown") .empty(), "model: dest by name unknown app empty");
+    cfg.appDest[L"Unknown"] = L"cat:2";
+    CHECK(EffectiveDestByName(cfg, reg, L"Unknown") == L"cat:2", "model: dest by name falls back to appDest");
+    cfg.appDest.erase(L"Unknown");
+
+    CHECK(DisplayNameForGroup(cfg, L"custom:c1", L"Native") == L"MyCat", "model: custom display name");
+    CHECK(DisplayNameForGroup(cfg, L"cat:2", L"Native2") == L"Renamed2", "model: renamed display name");
+    CHECK(DisplayNameForGroup(cfg, L"cat:1", L"Native1") == L"Native1", "model: native fallback name");
+
+    std::vector<NativeGroupSnapshot> groups = {
+        {1, L"Cat1", { reg.FindByNameFirst(L"AppA")->id, reg.FindByNameFirst(L"AppB")->id }},
+        {2, L"Cat2", { reg.FindByNameFirst(L"AppC")->id, reg.FindByNameFirst(L"AppD")->id }},
+    };
+    DesiredState d = BuildDesiredState(cfg, reg, groups);
+    CHECK(d.nativeGroups.size() == 2 && d.customGroups.size() == 1, "model: group plan counts");
+    CHECK(d.nativeGroups[0].key == L"cat:1" && d.nativeGroups[0].appIds.empty(), "model: cat:1 loses apps moved to custom");
+    CHECK(d.nativeGroups[1].key == L"cat:2" && d.nativeGroups[1].name == L"Renamed2", "model: cat:2 renamed plan");
+    CHECK(d.nativeGroups[1].appIds.size() == 1 && d.nativeGroups[1].appIds[0] == reg.FindByNameFirst(L"AppD")->id, "model: cat:2 keeps only AppD (AppC hidden)");
+    CHECK(d.nativeChanges, "model: native changes detected");
+    CHECK(d.customGroups[0].key == L"custom:c1" && d.customGroups[0].isCustom, "model: custom plan key");
+    CHECK(d.customGroups[0].appIds.size() == 2, "model: custom gets both members");
+    CHECK(d.customGroups[0].appIds[0] == reg.FindByNameFirst(L"AppB")->id && d.customGroups[0].appIds[1] == reg.FindByNameFirst(L"AppA")->id, "model: custom order follows config apps order");
+    CHECK(d.dirtyKeys.count(L"cat:1") && d.dirtyKeys.count(L"custom:c1") && d.dirtyKeys.count(L"cat:2"), "model: dirty keys include affected groups");
+    CHECK(!d.dirtyKeys.count(L"none"), "model: hidden marker never a group key");
+
+    // Idempotence: applying the desired state makes native groups stable.
+    std::vector<NativeGroupSnapshot> applied = {
+        {1, L"Cat1", d.nativeGroups[0].appIds },
+        {2, L"Cat2", d.nativeGroups[1].appIds },
+    };
+    DesiredState d2 = BuildDesiredState(cfg, reg, applied);
+    CHECK(!d2.nativeChanges, "model: desired state stable after apply");
+
+    CHECK(AppListsEqual({1, 2}, {1, 2}), "model: AppListsEqual same");
+    CHECK(!AppListsEqual({1, 2}, {2, 1}), "model: AppListsEqual order matters");
+    CHECK(!AppListsEqual({1}, {1, 2}), "model: AppListsEqual size matters");
+
+    // Config mutation helpers.
+    Config m;
+    ConfigCreateCustom(m, L"c1", L"One");
+    ConfigCreateCustom(m, L"c2", L"Two");
+    AppRegistry mreg = MakeRegistry({ {L"Alpha", 1, 0x21}, {L"Beta", 2, 0x22} });
+    ConfigAddAppToCategory(m, mreg, L"Alpha", L"custom:c1");
+    CHECK(m.appDest[L"Alpha"] == L"custom:c1" && m.customs[0].apps.size() == 1 && m.customs[0].apps[0] == L"Alpha", "model: add app to custom");
+    ConfigAddAppToCategory(m, mreg, L"Alpha", L"custom:c2");
+    CHECK(m.customs[0].apps.empty() && m.customs[1].apps.size() == 1 && m.appDest[L"Alpha"] == L"custom:c2", "model: move app between customs");
+    ConfigAddAppToCategory(m, mreg, L"Alpha", L"cat:1");
+    CHECK(m.appDest.count(L"Alpha") == 0 && m.customs[1].apps.empty(), "model: move back to own native category clears override");
+    ConfigAddAppToCategory(m, mreg, L"Beta", L"cat:1");
+    CHECK(m.appDest[L"Beta"] == L"cat:1", "model: move to foreign native category sets override");
+    ConfigRemoveAppFromCategory(m, L"Beta", L"cat:1");
+    CHECK(m.appDest[L"Beta"] == L"none", "model: remove from native hides app");
+    ConfigAddAppToCategory(m, mreg, L"Alpha", L"custom:c1");
+    ConfigRemoveAppFromCategory(m, L"Alpha", L"custom:c1");
+    CHECK(m.customs[0].apps.empty() && m.appDest.count(L"Alpha") == 0, "model: remove from custom clears membership and override");
+
+    Config del;
+    ConfigCreateCustom(del, L"d1", L"Del");
+    del.customs[0].apps = { L"X" };
+    del.appDest[L"X"] = L"custom:d1";
+    del.icons[L"custom:d1"] = { L"", L"A" };
+    ConfigDeleteCustom(del, L"custom:d1");
+    CHECK(del.customs.empty() && del.appDest.empty() && del.icons.empty(), "model: delete custom cleans references");
+    ConfigDeleteCustom(del, L"cat:1");
+    CHECK(del.customs.empty(), "model: delete native key is a no-op");
+
+    Config rn;
+    ConfigCreateCustom(rn, L"r1", L"R");
+    rn.customs[0].apps = { L"Old", L"Keep", L"Old" };
+    rn.appDest[L"Old"] = L"custom:r1";
+    rn.appDest[L"New"] = L"cat:2";
+    ConfigMigrateAppRename(rn, L"Old", L"New");
+    CHECK(rn.appDest[L"New"] == L"cat:2" && rn.appDest.count(L"Old") == 0, "model: rename migrates override without clobbering existing target");
+    CHECK(rn.customs[0].apps.size() == 2 && rn.customs[0].apps[0] == L"New" && rn.customs[0].apps[1] == L"Keep", "model: rename updates and dedups memberships");
+    ConfigMigrateAppRename(rn, L"New", L"New");
+    CHECK(rn.appDest[L"New"] == L"cat:2", "model: rename to same name is no-op");
+    ConfigMigrateAppRename(rn, L"Keep", L"Fresh");
+    CHECK(rn.appDest.count(L"Fresh") == 0 && rn.customs[0].apps[1] == L"Fresh", "model: rename without override only updates memberships");
+
+    Config pr;
+    ConfigCreateCustom(pr, L"p1", L"P");
+    pr.customs[0].apps = { L"Live", L"Gone1", L"Gone2" };
+    pr.appDest[L"Live"] = L"custom:p1";
+    pr.appDest[L"Gone1"] = L"cat:1";
+    size_t removed = PruneConfigReferences(pr, { L"Live" });
+    CHECK(removed == 3, "model: prune counts removed references");
+    CHECK(pr.customs[0].apps.size() == 1 && pr.customs[0].apps[0] == L"Live", "model: prune keeps live membership");
+    CHECK(pr.appDest.size() == 1 && pr.appDest.count(L"Live") == 1, "model: prune keeps live override");
+}
+
 static void TestImageLimits() {
     CHECK(!w11img::FileSizeAllowed(0), "image empty file rejected");
     CHECK(w11img::FileSizeAllowed(1) && w11img::FileSizeAllowed(w11img::kMaxFileBytes), "image file size boundary");
@@ -167,17 +450,66 @@ static void TestCryptoAndPolicy() {
     CHECK(!w11policy::ShouldFreeRemoteMemoryAfterWait(WAIT_TIMEOUT), "remote memory NOT freed on WAIT_TIMEOUT");
     CHECK(!w11policy::ShouldFreeRemoteMemoryAfterWait(WAIT_FAILED), "remote memory NOT freed on WAIT_FAILED");
 
+    using w11policy::PendingCleanupAction;
+    CHECK(w11policy::DecidePendingCleanup(WAIT_OBJECT_0, false) == PendingCleanupAction::WaitFinished, "cleanup: WAIT_OBJECT_0 + alive -> free + close");
+    CHECK(w11policy::DecidePendingCleanup(WAIT_TIMEOUT, false) == PendingCleanupAction::Retain, "cleanup: WAIT_TIMEOUT + alive -> retain record");
+    CHECK(w11policy::DecidePendingCleanup(WAIT_FAILED, false) == PendingCleanupAction::Retain, "cleanup: WAIT_FAILED + alive -> retain record (never drop)");
+    CHECK(w11policy::DecidePendingCleanup(0x1234, false) == PendingCleanupAction::Retain, "cleanup: unexpected wait + alive -> retain record");
+    CHECK(w11policy::DecidePendingCleanup(WAIT_FAILED, true) == PendingCleanupAction::DropProcessGone, "cleanup: WAIT_FAILED + process gone -> drop record");
+    CHECK(w11policy::DecidePendingCleanup(WAIT_TIMEOUT, true) == PendingCleanupAction::DropProcessGone, "cleanup: WAIT_TIMEOUT + process gone -> drop record");
+    CHECK(w11policy::ShouldRetainAfterWait(WAIT_TIMEOUT) && w11policy::ShouldRetainAfterWait(WAIT_FAILED) && !w11policy::ShouldRetainAfterWait(WAIT_OBJECT_0), "inject wait retains pending on timeout/failure");
+
     CHECK(wcslen(w11rva::kSupportedStartMenuVersion) > 0, "rva supported version set");
     CHECK(w11rva::RVA_GET_DISPLAYNAME == 0x054460 && w11rva::RVA_CATEGORIZED_GROUPS == 0x2D4150, "rva constants match verified build");
     CHECK(w11rva::SIG_GET_DISPLAYNAME[0] == 0x40 && w11rva::SIG_CATEGORIZED_GROUPS[0] == 0x40, "rva signatures present");
 }
 
+static void TestLifecycleCore() {
+    using namespace w11life;
+    LifecycleCore c;
+    CHECK(c.Current() == State::Unloaded, "lifecycle initial Unloaded");
+    CHECK(c.BeginInitialize(), "lifecycle BeginInitialize from Unloaded");
+    CHECK(!c.BeginInitialize(), "lifecycle double Initialize refused while Initializing");
+    c.MarkRunning();
+    CHECK(c.Current() == State::Running, "lifecycle Running");
+    CHECK(!c.BeginInitialize(), "lifecycle Initialize refused while Running");
+    CHECK(c.BeginUninstall(), "lifecycle BeginUninstall from Running");
+    CHECK(c.Current() == State::Stopping, "lifecycle Stopping");
+    CHECK(!c.BeginInitialize(), "lifecycle Initialize refused while Stopping");
+    // Timeout: worker still alive -> Failed, handle retained; re-init refused; retry succeeds.
+    CHECK(!c.CompleteUninstall(false, true, true), "lifecycle timeout -> incomplete");
+    CHECK(c.Current() == State::Failed, "lifecycle timeout -> Failed");
+    CHECK(!c.BeginInitialize(), "lifecycle Initialize refused while Failed");
+    CHECK(c.BeginUninstall(), "lifecycle retry BeginUninstall from Failed");
+    CHECK(c.Current() == State::Stopping, "lifecycle retry -> Stopping");
+    CHECK(!c.CompleteUninstall(true, false, false), "lifecycle hooks busy -> Failed");
+    CHECK(c.Current() == State::Failed, "lifecycle hooks busy -> Failed");
+    CHECK(c.BeginUninstall(), "lifecycle second retry");
+    CHECK(c.CompleteUninstall(true, true, true), "lifecycle retry completes");
+    CHECK(c.Current() == State::Stopped, "lifecycle Stopped");
+    CHECK(c.BeginInitialize(), "lifecycle re-init allowed from Stopped");
+    // Repeated uninstall on Stopped is a no-op; PlanUninstall marks alreadyDone.
+    LifecycleCore c2;
+    CHECK(c2.BeginInitialize(), "lifecycle c2 init");
+    c2.WorkerCrashed();
+    CHECK(c2.Current() == State::Failed, "lifecycle worker crash -> Failed");
+    CHECK(!PlanUninstall(State::Stopped).signalStop && PlanUninstall(State::Stopped).alreadyDone, "lifecycle PlanUninstall Stopped idempotent");
+    CHECK(PlanUninstall(State::Failed).waitWorker && PlanUninstall(State::Failed).finalize, "lifecycle PlanUninstall Failed retries wait+finalize");
+    CHECK(PlanUninstall(State::Running).signalStop && PlanUninstall(State::Running).waitWorker, "lifecycle PlanUninstall Running stops worker");
+    CHECK(CanInitialize(State::Unloaded) && CanInitialize(State::Stopped) && !CanInitialize(State::Stopping) && !CanInitialize(State::Failed), "lifecycle CanInitialize rules");
+}
+
 int main() {
     TestJson();
+    TestJsonStrict();
     TestFileUtils();
     TestConfig();
+    TestConfigStatuses();
+    TestAppRegistry();
+    TestCategoryModel();
     TestImageLimits();
     TestCryptoAndPolicy();
+    TestLifecycleCore();
     printf("UNIT_TESTS pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

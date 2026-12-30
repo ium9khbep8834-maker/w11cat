@@ -2,8 +2,8 @@
     "product":  "w11cat",
     "version":  "1.0.1",
     "releaseTag":  "v1.0.1",
-    "sourceCommit":  "49b9de892e9f68693bc42bd9b5ec2faba692dba4",
-    "builtAtUtc":  "2026-12-30T05:41:06Z",
+    "sourceCommit":  "1a4797b40b817fd662a84fed7023020874bdf9a3",
+    "builtAtUtc":  "2026-12-30T06:22:26Z",
     "toolchain":  {
                       "zig":  "0.15.2",
                       "windowsSdk":  "10.0.22621.0",
@@ -20,8 +20,8 @@
                                          "size":  792576
                                      },
                       "w11cat-watch.exe":  {
-                                               "sha256":  "624f853c9a81a09db62216d90367db1fdb305434b81f5b99f2c521b36a7905b7",
-                                               "size":  433152
+                                               "sha256":  "53b6b540229b1dcd75a02091af3f735d4cad74a333802ba8ee9307dd01ab2e2f",
+                                               "size":  439296
                                            }
                   },
     "signature":  {

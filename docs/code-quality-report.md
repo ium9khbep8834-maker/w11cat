@@ -133,6 +133,43 @@ watcher（`w11cat-watch.exe`）：`watch/w11cat_watch.cpp` + `sha256.h`、`injec
 - 测试计数更新：C++ 单测 245 → **250**；`tests/test_install.ps1` 40 → **97**；其余套件不变。
 - 本轮未改动的模块：AppRegistry / CategoryModel / `w11cat.cpp` / 安装下载与信任链。
 
-## 3. 阶段 2/3：模型层接入（见后续提交）
+## 3. 阶段 2：AppRegistry 生产接入（已完成，2026-12-30）
 
-（本文件在阶段 2/3/4/5/6 完成后继续更新。）
+### 3.1 唯一注册表与数据流
+
+- 正式 DLL 引入 `#include "model/app_registry.h"`，使用 `AppRegistry g_appRegistry` 与 `std::map<AppId, wf::IInspectable> g_appVms`；两者与配置/分类状态一样由 `g_cfgMu` 保护。
+- `g_appRegistry` 是应用显示名称、原生分类、身份、`present` 状态与顺序的唯一数据源；`g_appVms` 仅保存当前快照中 `AppId -> WinRT VM` 强引用，不再保存名称/原生分类/顺序。
+- `ApplyPass` 数据流：
+  1. 严格枚举 `CategorizedGroups` 原生分类、每个分类的 `CategoryId`、`g_getApps` 返回的 `IVector<IInspectable>` 及各磁贴的显示名称与 VM ABI；同时枚举本 DLL 已创建自定义分组中的磁贴（这些应用已从原生分组的 Apps 集合移出，必须作为当前存活应用观察，否则连续完整快照会误剪枝）。
+  2. 构造 `AppSnapshot { AppObservation{name, nativeCat, vmKey} }` 与严格平行的 `obsVms`；`vmKey` 仅用当前 VM ABI 地址作当轮匹配键，不作为永久 AppId。
+  3. 完整性校验全部通过（原生分类存在且非空、观察列表非空、无枚举异常、无不可读磁贴身份）后调用 `g_appRegistry.Update(snapshot)`；不完整快照记录 `[apply] incomplete snapshot (...)` 并直接返回，不调用 Update、不推进缺席计数、不替换 `g_appVms`、不执行分类同步。
+  4. 校验 `observationIds.size()` 与 `snapshot.apps.size()`/`obsVms.size()` 一致，按 `observationIds[i]` 建立候选 `AppId -> VM` 映射并逐项验证（AppId 非 0、存在且 present、无重复 AppId、VM 非空且 ABI 与 `vmKey` 一致），验证通过后才 `g_appVms.swap(newVms)`。
+  5. 将每个原生分类快照的观察索引转换为 `AppId` 列表；按 `PresentOrder()` 计算原生分类期望 AppId、按配置名称顺序 + `PresentOrder()` 补齐计算自定义分类期望 AppId；`SetGroupApps`/`CreateGroup`/`SyncCardItems`/`ReadGroupApps` 全部按 AppId 查找当前 VM。
+- 旧 `struct AppReg`、`g_apps`、`g_appOrder` 及按名称查 VM 的逻辑已从 `w11cat.cpp` 彻底移除；`FindByNameFirst` 不在生产代码直接使用，改为本地 `FindPresentAppByNameFirstLocked` 等辅助函数（仅从 `PresentOrder()` 且 `present` 的记录中选择，支持旧菜单只知名称时的首实例兼容回退）。
+
+### 3.2 改动文件
+
+- `src/w11cat/w11cat.cpp`：接入 AppRegistry；重写数据引擎与 `ApplyPass` 完整快照采集/更新/VM 映射校验；迁移 `EffectiveDest*`、`DesiredAppsForCustom`（现 `DesiredAppIdsForCustomLocked`）、原生/自定义期望列表、`ReadGroupApps`、`SetGroupApps`、`CreateGroup`、`SyncCardItems`、`ShowAddAppsDialog`、`ShowRemoveAppsDialog`、`AddAppToCategory`、`HandleGridCtx`、`LogStateSummary`、`ResetRuntimeStateForInit`；保留 `keepFolders` 文件夹槽位处理与卡片 overflow stack 对象复用。
+- `tools/build_zig.ps1`：正式 `$dllSources` 加入 `src/w11cat/model/app_registry.cpp`；**未加入** `category_model.cpp`。
+- `src/w11cat/watch/expected_dll_hash.h`：由两阶段构建脚本重新生成，包含新 DLL 的 SHA-256（watcher 内嵌哈希同步更新，注入策略/ABI 未改）。
+- `tests/unit_tests.cpp`：`TestAppRegistry` 扩充 21 项断言（见 3.4）。
+- `docs/audit-stage2.md`：阶段 2 审查与实机验证记录。
+
+### 3.3 兼容语义与阶段边界
+
+- 配置 schema v2 未改，仍以显示名称作为 `appDest` / 自定义成员键；同名应用拥有不同 AppId 与独立 VM 引用，但显式名称配置作用于所有同名实例；无显式配置时原生分类回退按每个 `AppEntry.nativeCat` 分别计算。
+- 自定义分类列表：按配置名称顺序收集所有当前存在的同名 AppId，同一 AppId 只加一次，再按 `PresentOrder()` 补齐其他匹配项；原生分类列表严格按 `PresentOrder()`，不按 `std::map<AppId>` 数值顺序。
+- 对话框 `添加应用/移除应用` 按显示名称去重展示；旧菜单/上下文路径只知名称时使用第一个当前存在的同名实例兼容回退，不读取已缺席记录。
+- `RegistryUpdate.renamed`、`removedNames`、新增/当前/剪枝数量只写日志做诊断；**未**调用 `ConfigMigrateAppRename` / `PruneConfigReferences`，也未编译/链接 `category_model.cpp`；剪枝不修改配置文件，后续由阶段 3 决定消费方式。
+
+### 3.4 测试与验证
+
+- `TestAppRegistry` 原有场景保持通过，新增 21 项断言覆盖：连续相同完整快照 AppId/顺序稳定、VM 重建保持 AppId、同 VM 改名事件、跨原生分类移动、同名应用跨分类独立 AppId/按实例原生回退与显式名称配置兼容、`vmKey==0` 名称+分类回退、缺席 1/2 轮重新出现计数清零且身份保留、连续三轮剪枝阈值、Clear 后重新扫描无旧状态残留、`observationIds` 与输入观察一一对应（含重名/`vmKey=0`）。
+- 全套测试：`UNIT_TESTS pass=271 fail=0`、`SECURITY_TESTS pass=43 fail=0`、`WATCHER_TESTS pass=4 fail=0`、`BOOTSTRAP_TESTS pass=6 fail=0`、`INSTALL_TESTS pass=407 fail=0`、`LIFECYCLE_TEST PASS cycles=3 immediate=1`、`ALL_TESTS_PASSED`。
+- 实机（目标 Win11 26300）使用本地临时测试包（新 DLL/watcher 与匹配哈希，未提交临时元数据）验证并通过：注入、原生分类卡片/列表、移入/移出自定义分类并重开保持、展开顺序、右键菜单、新建/重命名/删除/添加应用、overflow stack 与卡片预览、连续扫描 `apps=50 live=50 pruned=0`；测试后已卸载临时包并恢复原始配置与官方安装。详见 `docs/audit-stage2.md`。
+
+### 3.5 遗留边界（阶段 3 待办）
+
+- 同名真实应用样本在当前机器不存在，实机重名实例合并防护未覆盖（由模型测试与代码路径验证）。
+- 不完整快照的各故障分支（分类 ID 读取失败、应用集合读取失败、磁贴名称不可读等）通过代码审阅与日志路径确认，未在真实宿主上注入故障强制触发。
+- 重命名/剪枝事件的配置迁移与清理、CategoryModel 生产接入、UI/生命周期其他重复实现合并留待阶段 3+；本阶段未更新 `dist/`、`release/release.json`、README 或 Release 自动化，旧发布包校验与旧 dist 仍对应上一版二进制。

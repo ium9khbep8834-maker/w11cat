@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <cstdio>
 #include <cstring>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -307,6 +308,114 @@ static void TestAppRegistry() {
     CHECK(pr.FindByNameFirst(L"Gamma") == nullptr, "registry: pruned entry gone");
     pr.Clear();
     CHECK(pr.PresentCount() == 0 && pr.PresentOrder().empty(), "registry: Clear empties state");
+
+    // ---- stage 2 supplemental production-integration scenarios ----
+    // 1) Consecutive identical complete snapshots keep ids and PresentOrder stable.
+    {
+        AppRegistry r;
+        AppSnapshot s;
+        s.apps = { {L"One", 1, 0xD01}, {L"Two", 2, 0xD02}, {L"Three", 3, 0xD03} };
+        RegistryUpdate a = r.Update(s);
+        std::vector<AppId> orderA = r.PresentOrder();
+        RegistryUpdate b = r.Update(s);
+        CHECK(a.observationIds.size() == 3 && b.observationIds == a.observationIds, "registry2: identical snapshots keep ids");
+        CHECK(r.PresentOrder() == orderA && orderA == a.liveOrder, "registry2: identical snapshots keep PresentOrder");
+        CHECK(!b.anyChange, "registry2: identical snapshot no change");
+    }
+    // 2) vmKey == 0 falls back to name + nativeCat, then name alone for category move.
+    {
+        AppRegistry r;
+        AppSnapshot s;
+        s.apps = { {L"NoVm", 1, 0}, {L"Other", 2, 0xE02} };
+        RegistryUpdate u1 = r.Update(s);
+        AppId id0 = u1.observationIds[0];
+        RegistryUpdate u2 = r.Update(s);
+        CHECK(u2.observationIds[0] == id0, "registry2: vmKey=0 same name+cat keeps id");
+        AppSnapshot sMove;
+        sMove.apps = { {L"NoVm", 3, 0}, {L"Other", 2, 0xE02} };
+        RegistryUpdate u3 = r.Update(sMove);
+        CHECK(u3.observationIds[0] == id0 && r.FindById(id0)->nativeCat == 3, "registry2: vmKey=0 category move keeps id via name");
+        AppRegistry dup;
+        AppSnapshot sd;
+        sd.apps = { {L"NoVmDup", 1, 0}, {L"NoVmDup", 1, 0} };
+        RegistryUpdate ud = dup.Update(sd);
+        CHECK(ud.observationIds.size() == 2 && ud.observationIds[0] != ud.observationIds[1], "registry2: vmKey=0 duplicate names still get distinct ids");
+    }
+    // 3) Absent one/two rounds then reappear: counter resets, identity preserved.
+    {
+        AppRegistry r;
+        AppSnapshot full;
+        full.apps = { {L"Alpha", 1, 0xF01}, {L"Beta", 1, 0xF02}, {L"Gamma", 2, 0xF03} };
+        RegistryUpdate base = r.Update(full);
+        AppId gamma = base.observationIds[2];
+        AppSnapshot noGamma;
+        noGamma.apps = { {L"Alpha", 1, 0xF01}, {L"Beta", 1, 0xF02} };
+        RegistryUpdate miss1 = r.Update(noGamma);
+        CHECK(r.FindById(gamma) && !r.FindById(gamma)->present && r.FindById(gamma)->absentGenerations == 1, "registry2: absent 1 round increments counter");
+        CHECK(miss1.liveOrder.size() == 2, "registry2: absent app not in liveOrder");
+        RegistryUpdate back1 = r.Update(full);
+        CHECK(back1.observationIds[2] == gamma && r.FindById(gamma)->present && r.FindById(gamma)->absentGenerations == 0, "registry2: reappear after 1 round keeps id and resets counter");
+        r.Update(noGamma);
+        r.Update(noGamma);
+        CHECK(r.FindById(gamma) && !r.FindById(gamma)->present && r.FindById(gamma)->absentGenerations == 2, "registry2: absent 2 rounds counter=2");
+        RegistryUpdate back2 = r.Update(full);
+        CHECK(back2.observationIds[2] == gamma && r.FindById(gamma)->present && r.FindById(gamma)->absentGenerations == 0, "registry2: reappear after 2 rounds keeps id and resets counter");
+    }
+    // 4) Clear then rescan does not reuse old runtime state (renames/absent state gone).
+    {
+        AppRegistry r;
+        AppSnapshot s;
+        s.apps = { {L"Orig", 1, 0x111} };
+        r.Update(s);
+        AppSnapshot renamed;
+        renamed.apps = { {L"Renamed", 1, 0x111} };
+        r.Update(renamed);
+        r.Update(AppSnapshot{});
+        r.Clear();
+        AppSnapshot fresh;
+        fresh.apps = { {L"Orig", 1, 0x222}, {L"New", 2, 0x223} };
+        RegistryUpdate u = r.Update(fresh);
+        CHECK(u.anyChange && r.All().size() == 2 && r.PresentCount() == 2, "registry2: rescan after Clear starts fresh");
+        CHECK(r.FindById(1) && r.FindById(1)->name == L"Orig" && r.FindById(1)->absentGenerations == 0, "registry2: Clear resets old rename/absent state");
+    }
+    // 5) observationIds align 1:1 with input observations (duplicates included).
+    {
+        AppRegistry r;
+        AppSnapshot s;
+        s.apps = { {L"Same", 1, 0x201}, {L"Same", 2, 0x202}, {L"Zero", -1, 0}, {L"Same", 1, 0x203} };
+        RegistryUpdate u = r.Update(s);
+        bool aligned = u.observationIds.size() == s.apps.size();
+        std::set<AppId> ids;
+        for (size_t i = 0; aligned && i < s.apps.size(); i++) {
+            AppEntry const* e = r.FindById(u.observationIds[i]);
+            if (!e || e->name != s.apps[i].name || e->nativeCat != s.apps[i].nativeCat) aligned = false;
+            ids.insert(u.observationIds[i]);
+        }
+        CHECK(aligned, "registry2: observationIds align with every input observation");
+        CHECK(ids.size() == s.apps.size(), "registry2: duplicate names yield distinct observation ids");
+    }
+    // 6) Same-name apps in different native categories: explicit config semantics and
+    //    per-entry native fallback (config keyed by display name still applies to both).
+    {
+        AppRegistry r;
+        AppSnapshot s;
+        s.apps = { {L"Dup", 1, 0x301}, {L"Dup", 2, 0x302} };
+        RegistryUpdate u = r.Update(s);
+        std::vector<AppEntry const*> all = r.FindAllByName(L"Dup");
+        CHECK(all.size() == 2 && u.observationIds[0] != u.observationIds[1], "registry2: same-name cross-cat apps get distinct ids");
+        CHECK(all.size() == 2 && all[0]->nativeCat == 1 && all[1]->nativeCat == 2, "registry2: same-name cross-cat entries keep separate nativeCat");
+        Config cExplicit;
+        cExplicit.appDest[L"Dup"] = L"custom:c1";
+        ConfigCreateCustom(cExplicit, L"c1", L"CatOne");
+        CHECK(all.size() == 2 && EffectiveDestKey(cExplicit, *all[0]) == L"custom:c1" && EffectiveDestKey(cExplicit, *all[1]) == L"custom:c1", "registry2: explicit name-keyed appDest applies to all same-name instances");
+        Config cMember;
+        ConfigCreateCustom(cMember, L"c1", L"CatOne");
+        cMember.customs[0].apps = { L"Dup" };
+        CHECK(all.size() == 2 && EffectiveDestKey(cMember, *all[0]) == L"custom:c1" && EffectiveDestKey(cMember, *all[1]) == L"custom:c1", "registry2: name-keyed custom membership applies to all same-name instances");
+        Config cPlain;
+        CHECK(all.size() == 2 && EffectiveDestKey(cPlain, *all[0]) == L"cat:1" && EffectiveDestKey(cPlain, *all[1]) == L"cat:2", "registry2: no explicit config -> per-entry nativeCat fallback");
+        CHECK(EffectiveDestByName(cPlain, r, L"Dup") == L"cat:1", "registry2: name-only compatibility path uses first present instance");
+    }
 }
 
 static AppRegistry MakeRegistry(std::vector<AppObservation> const& apps) {

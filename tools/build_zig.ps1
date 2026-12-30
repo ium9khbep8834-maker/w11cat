@@ -80,6 +80,7 @@ $dllSources = @(
     (Join-Path $root 'src\w11cat\core\log.cpp'),
     (Join-Path $root 'src\w11cat\platform\file_utils.cpp'),
     (Join-Path $root 'src\w11cat\model\json.cpp'),
+    (Join-Path $root 'src\w11cat\model\app_registry.cpp'),
     (Join-Path $root 'src\w11cat\storage\config_store.cpp'),
     (Join-Path $root 'src\w11cat\ui\image_loader.cpp'),
     (Join-Path $root 'src\w11cat\w11cat.cpp')

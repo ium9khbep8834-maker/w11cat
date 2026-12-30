@@ -78,6 +78,7 @@ namespace wst = winrt::Windows::Storage;
 #include "core/log.h"
 #include "platform/file_utils.h"
 #include "model/json.h"
+#include "model/app_registry.h"
 #include "storage/config_store.h"
 #include "ui/image_loader.h"
 #include "runtime/lifecycle_core.h"
@@ -236,13 +237,10 @@ static std::map<void*, void*> g_implByInner; // CategoryControl 内部 XAML 对�
 // 配置真正改变了应用归属的分组（cat:N / custom:id）：只有这些卡片的槽位需要修正
 static std::set<std::wstring> g_dirtyKeys;
 static std::map<int, std::wstring> g_nativeNames;          // catId -> native display name
-struct AppReg {
-    std::wstring name;
-    wf::IInspectable vm{nullptr};
-    int nativeCat = -1;
-};
-static std::map<std::wstring, AppReg> g_apps;
-static std::vector<std::wstring> g_appOrder;
+// AppRegistry 是应用名称/原生分类/身份/存在状态/顺序的唯一数据源；
+// g_appVms 仅保存当前快照中 AppId -> WinRT VM 强引用，两者都由 g_cfgMu 保护。
+static AppRegistry g_appRegistry;
+static std::map<AppId, wf::IInspectable> g_appVms;
 static wuxc::MenuFlyout g_activeMenu{nullptr};
 static wf::IAsyncOperation<wuxc::ContentDialogResult> g_pendingDialogOp{nullptr};
 static wuxc::ContentDialog g_currentDialog{nullptr};
@@ -440,29 +438,124 @@ static int32_t __stdcall GetZoomedName_Hook(void* self, void** out) {
 }
 
 // ============================================================ 数据引擎
-static std::wstring EffectiveDest(std::wstring const& app) {
+// AppRegistry is the single source of truth for app identity, display name,
+// native category, present state and order. g_appVms only maps current AppIds
+// to WinRT VM strong references. All access requires g_cfgMu.
+
+static AppEntry const* FindPresentAppByIdLocked(AppId id) {
+    AppEntry const* e = g_appRegistry.FindById(id);
+    return (e && e->present) ? e : nullptr;
+}
+static AppEntry const* FindPresentAppByNameFirstLocked(std::wstring const& name) {
+    for (AppId id : g_appRegistry.PresentOrder()) {
+        AppEntry const* e = g_appRegistry.FindById(id);
+        if (e && e->present && e->name == name) return e;
+    }
+    return nullptr;
+}
+static std::vector<AppEntry const*> FindPresentAppsByNameLocked(std::wstring const& name) {
+    std::vector<AppEntry const*> out;
+    for (AppId id : g_appRegistry.PresentOrder()) {
+        AppEntry const* e = g_appRegistry.FindById(id);
+        if (e && e->present && e->name == name) out.push_back(e);
+    }
+    return out;
+}
+static wf::IInspectable VmForAppIdLocked(AppId id) {
+    auto it = g_appVms.find(id);
+    return it == g_appVms.end() ? wf::IInspectable{nullptr} : it->second;
+}
+static void* VmAbiForAppIdLocked(AppId id) {
+    auto it = g_appVms.find(id);
+    if (it == g_appVms.end() || !it->second) return nullptr;
+    return winrt::get_abi(it->second);
+}
+static AppId FindAppIdByVmAbiLocked(void* abi) {
+    if (!abi) return 0;
+    for (auto const& kv : g_appVms) {
+        if (kv.second && winrt::get_abi(kv.second) == abi) return kv.first;
+    }
+    return 0;
+}
+// Apps that only appear in our custom groups (removed from their native group by
+// SetGroupApps) still need a stable nativeCat fallback for "move back to native".
+static int PreserveNativeCatLocked(uintptr_t vmKey, std::wstring const& name) {
+    if (vmKey) {
+        for (auto const& kv : g_appRegistry.All()) {
+            if (kv.second.vmKey == vmKey) return kv.second.nativeCat;
+        }
+    }
+    bool haveName = false;
+    int nameCat = -1;
+    for (auto const& kv : g_appRegistry.All()) {
+        if (kv.second.name == name) {
+            if (!haveName) { nameCat = kv.second.nativeCat; haveName = true; }
+        }
+    }
+    return haveName ? nameCat : -1;
+}
+static std::wstring EffectiveDestForEntryLocked(AppEntry const& e) {
+    auto it = g_cfg.appDest.find(e.name);
+    if (it != g_cfg.appDest.end() && !it->second.empty()) return it->second;
+    for (auto const& c : g_cfg.customs) {
+        if (std::find(c.apps.begin(), c.apps.end(), e.name) != c.apps.end()) return CustomKey(c.id);
+    }
+    if (e.nativeCat >= 0) return KeyForCat(e.nativeCat);
+    return L"";
+}
+// Compatibility path for legacy menu helpers that only know a display name and
+// cannot distinguish a specific VM: use the first PRESENT app with that name.
+// Explicit config still applies even when no present entry exists.
+static std::wstring EffectiveDestByNameLocked(std::wstring const& app) {
+    if (AppEntry const* e = FindPresentAppByNameFirstLocked(app)) return EffectiveDestForEntryLocked(*e);
     auto it = g_cfg.appDest.find(app);
     if (it != g_cfg.appDest.end() && !it->second.empty()) return it->second;
     for (auto const& c : g_cfg.customs) {
         if (std::find(c.apps.begin(), c.apps.end(), app) != c.apps.end()) return CustomKey(c.id);
     }
-    auto itn = g_apps.find(app);
-    if (itn != g_apps.end() && itn->second.nativeCat >= 0) return KeyForCat(itn->second.nativeCat);
     return L"";
 }
-static std::vector<std::wstring> DesiredAppsForCustom(CustomCategory const& c) {
-    std::vector<std::wstring> desired;
+// Custom list: configured app-name order first (all present matches per name),
+// then remaining matching AppIds in registry PresentOrder; each AppId once.
+static std::vector<AppId> DesiredAppIdsForCustomLocked(CustomCategory const& c) {
+    std::vector<AppId> desired;
+    std::set<AppId> seen;
     std::wstring key = CustomKey(c.id);
-    auto add = [&](std::wstring const& n) {
-        if (desired.end() != std::find(desired.begin(), desired.end(), n)) return;
-        if (g_apps.find(n) == g_apps.end()) return;
-        desired.push_back(n);
+    auto add = [&](AppId id) {
+        if (id == 0 || !seen.insert(id).second) return;
+        AppEntry const* e = FindPresentAppByIdLocked(id);
+        if (!e) return;
+        if (EffectiveDestForEntryLocked(*e) != key) return;
+        desired.push_back(id);
     };
-    for (auto const& n : c.apps) if (EffectiveDest(n) == key) add(n);
-    for (auto const& n : g_appOrder) if (EffectiveDest(n) == key) add(n);
+    for (auto const& n : c.apps) {
+        for (AppEntry const* e : FindPresentAppsByNameLocked(n)) add(e->id);
+    }
+    for (AppId id : g_appRegistry.PresentOrder()) add(id);
     return desired;
 }
-static void ReadGroupApps(void* groupAbi, std::vector<std::pair<std::wstring, void*>>& out) {
+// Native list always follows AppRegistry::PresentOrder (never map<AppId> order).
+static std::vector<AppId> DesiredAppIdsForNativeLocked(int catId) {
+    std::vector<AppId> desired;
+    std::wstring key = KeyForCat(catId);
+    for (AppId id : g_appRegistry.PresentOrder()) {
+        AppEntry const* e = FindPresentAppByIdLocked(id);
+        if (e && EffectiveDestForEntryLocked(*e) == key) desired.push_back(id);
+    }
+    return desired;
+}
+// Dialog display compatibility: unique display names in registry order.
+static std::vector<std::wstring> PresentUniqueNamesLocked() {
+    std::vector<std::wstring> names;
+    std::set<std::wstring> seen;
+    for (AppId id : g_appRegistry.PresentOrder()) {
+        AppEntry const* e = FindPresentAppByIdLocked(id);
+        if (!e) continue;
+        if (seen.insert(e->name).second) names.push_back(e->name);
+    }
+    return names;
+}
+static void ReadGroupApps(void* groupAbi, std::vector<std::pair<AppId, void*>>& out) {
     out.clear();
     if (!g_getApps || !groupAbi) return;
     void* appsRaw = nullptr;
@@ -478,10 +571,11 @@ static void ReadGroupApps(void* groupAbi, std::vector<std::pair<std::wstring, vo
         if (!IsTileClass(cls)) continue;
         std::wstring nm = GetAppNameByClass(winrt::get_abi(el), cls);
         if (nm.empty()) continue;
-        out.emplace_back(nm, winrt::get_abi(el));
+        void* abi = winrt::get_abi(el);
+        out.emplace_back(FindAppIdByVmAbiLocked(abi), abi);
     }
 }
-static void SetGroupApps(void* groupAbi, std::vector<std::wstring> const& desired, bool keepFolders) {
+static void SetGroupApps(void* groupAbi, std::vector<AppId> const& desired, bool keepFolders) {
     if (!g_getApps || !groupAbi) return;
     void* appsRaw = nullptr;
     if (g_getApps(groupAbi, &appsRaw) != 0 || !appsRaw) return;
@@ -502,15 +596,15 @@ static void SetGroupApps(void* groupAbi, std::vector<std::wstring> const& desire
             }
         }
     }
-    for (auto const& n : desired) {
-        auto it = g_apps.find(n);
-        if (it == g_apps.end() || !it->second.vm) continue;
-        void* a = winrt::get_abi(it->second.vm);
+    for (AppId id : desired) {
+        wf::IInspectable vm = VmForAppIdLocked(id);
+        if (!vm) continue;
+        void* a = winrt::get_abi(vm);
         bool dup = false;
         for (auto w : wantAbis) { if (w == a) { dup = true; break; } }
         if (dup) continue;
         wantAbis.push_back(a);
-        wantObjs.push_back(it->second.vm);
+        wantObjs.push_back(vm);
     }
     // 增量同步：先删掉目标里没有的项（从尾往前），再逐位置补齐/替换。
     // 不能整体清空重建 —— 集合一旦瞬时为空，原生展开的分类视图会立刻收起，
@@ -535,7 +629,7 @@ static void SetGroupApps(void* groupAbi, std::vector<std::wstring> const& desire
     while (vec.Size() > (uint32_t)wantObjs.size()) vec.RemoveAt(vec.Size() - 1);
     Log(L"[apply] group %p synced -> %d apps (diff)", groupAbi, (int)wantObjs.size());
 }
-static wf::IInspectable CreateGroup(std::wstring const& name, std::vector<std::wstring> const& appNames) {
+static wf::IInspectable CreateGroup(std::wstring const& name, std::vector<AppId> const& appIds) {
     if (!g_createInst || !g_createSelf || !g_getApps) return nullptr;
     void* resolver = ReadGlobalPtr(RVA_GLOBAL_RESOLVER);
     if (!resolver) return nullptr;
@@ -556,9 +650,9 @@ static wf::IInspectable CreateGroup(std::wstring const& name, std::vector<std::w
         winrt::attach_abi(appsInsp, appsRaw);
         auto appsVec = appsInsp.try_as<wfc::IVector<wf::IInspectable>>();
         if (appsVec) {
-            for (auto const& n : appNames) {
-                auto it = g_apps.find(n);
-                if (it != g_apps.end() && it->second.vm) appsVec.Append(it->second.vm);
+            for (AppId id : appIds) {
+                wf::IInspectable vm = VmForAppIdLocked(id);
+                if (vm) appsVec.Append(vm);
             }
         }
     }
@@ -579,12 +673,21 @@ static void RemoveFromVector(wfc::IVector<wf::IInspectable> const& vec, void* ab
 
 static void ApplyPass() {
     std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
-    if (!g_base || !g_getCatGroups || !g_getCategoryId || !g_getApps) return;
+    if (!g_base || !g_getCatGroups || !g_getCategoryId || !g_getApps) {
+        Log(L"[apply] incomplete snapshot: required resolver missing");
+        return;
+    }
     void* allApps = ReadGlobalPtr(RVA_GLOBAL_ALLAPPS);
-    if (!allApps) return;
+    if (!allApps) {
+        Log(L"[apply] incomplete snapshot: AllApps global pointer unavailable");
+        return;
+    }
     g_lastApplyMs.store(GetTickCount64());
     void* vecRaw = nullptr;
-    if (g_getCatGroups(allApps, &vecRaw) != 0 || !vecRaw) return;
+    if (g_getCatGroups(allApps, &vecRaw) != 0 || !vecRaw) {
+        Log(L"[apply] incomplete snapshot: CategorizedGroups read failed");
+        return;
+    }
     {
         static void* lastVec = nullptr;
         if (vecRaw != lastVec) { Log(L"[vec] CategorizedGroups %p -> %p", lastVec, vecRaw); lastVec = vecRaw; }
@@ -592,59 +695,212 @@ static void ApplyPass() {
     wf::IInspectable vecInsp{nullptr};
     winrt::attach_abi(vecInsp, vecRaw);
     auto vec = vecInsp.try_as<wfc::IVector<wf::IInspectable>>();
-    if (!vec) return;
+    if (!vec) {
+        Log(L"[apply] incomplete snapshot: CategorizedGroups is not IVector<IInspectable>");
+        return;
+    }
 
     struct NativeSnap {
         void* abi = nullptr;
         int catId = -1;
         std::wstring name;
-        std::vector<std::wstring> appNames;
+        std::vector<std::wstring> appNames; // logging signature
+        std::vector<size_t> obsIndices;     // indices into snapshot.apps / obsVms
+        std::vector<AppId> appIds;          // converted after registry update
     };
+    AppSnapshot snapshot;
+    std::vector<wf::IInspectable> obsVms;
+    std::map<void*, size_t> obsByAbi;
     std::vector<NativeSnap> snaps;
-    uint32_t n = vec.Size();
-    for (uint32_t i = 0; i < n; i++) {
-        wf::IInspectable el = vec.GetAt(i);
-        void* abi = winrt::get_abi(el);
-        if (!abi) continue;
-        if (g_customPtrToKey.count(abi)) continue;
-        int32_t cat = -1;
-        if (g_getCategoryId(abi, &cat) != 0 || cat < 0) continue;
-        NativeSnap s;
-        s.abi = abi;
-        s.catId = cat;
-        s.name = GetGroupNativeName(abi);
-        void* appsRaw = nullptr;
-        if (g_getApps(abi, &appsRaw) == 0 && appsRaw) {
+    bool complete = true;
+    std::wstring incompleteReason;
+
+    try {
+        // ---- 1. Native categories and their tiles ----
+        uint32_t n = vec.Size();
+        for (uint32_t i = 0; i < n && complete; i++) {
+            wf::IInspectable el = vec.GetAt(i);
+            if (!el) { complete = false; incompleteReason = L"null group element"; break; }
+            void* abi = winrt::get_abi(el);
+            if (!abi) { complete = false; incompleteReason = L"null group ABI"; break; }
+            if (g_customPtrToKey.count(abi)) continue; // our own custom group, not native
+            int32_t cat = -1;
+            if (g_getCategoryId(abi, &cat) != 0 || cat < 0) {
+                complete = false;
+                incompleteReason = L"get_CategoryId failed for group abi";
+                break;
+            }
+            NativeSnap s;
+            s.abi = abi;
+            s.catId = cat;
+            s.name = GetGroupNativeName(abi);
+            void* appsRaw = nullptr;
+            if (g_getApps(abi, &appsRaw) != 0 || !appsRaw) {
+                complete = false;
+                incompleteReason = L"get_Apps failed for native category " + std::to_wstring(cat);
+                break;
+            }
             wf::IInspectable appsInsp{nullptr};
             winrt::attach_abi(appsInsp, appsRaw);
             auto appsVec = appsInsp.try_as<wfc::IVector<wf::IInspectable>>();
-            if (appsVec) {
-                uint32_t m = appsVec.Size();
-                for (uint32_t j = 0; j < m; j++) {
-                    wf::IInspectable app = appsVec.GetAt(j);
-                    std::wstring cls = ClassOfObj(app);
-                    if (!IsTileClass(cls)) continue;
-                    std::wstring an = GetAppNameByClass(winrt::get_abi(app), cls);
-                    if (an.empty()) continue;
-                    s.appNames.push_back(an);
-                    auto it = g_apps.find(an);
-                    if (it == g_apps.end()) {
-                        AppReg r;
-                        r.name = an;
-                        r.vm = app;
-                        r.nativeCat = cat;
-                        g_apps[an] = r;
-                        g_appOrder.push_back(an);
-                    } else {
-                        if (winrt::get_abi(it->second.vm) != winrt::get_abi(app)) it->second.vm = app;
-                        if (it->second.nativeCat < 0) it->second.nativeCat = cat;
-                    }
+            if (!appsVec) {
+                complete = false;
+                incompleteReason = L"Apps is not IVector<IInspectable> for native category " + std::to_wstring(cat);
+                break;
+            }
+            uint32_t m = appsVec.Size();
+            for (uint32_t j = 0; j < m; j++) {
+                wf::IInspectable app = appsVec.GetAt(j);
+                if (!app) {
+                    complete = false;
+                    incompleteReason = L"null app element in native category " + std::to_wstring(cat);
+                    break;
                 }
+                std::wstring cls = ClassOfObj(app);
+                if (!IsTileClass(cls)) continue;
+                void* vmAbi = winrt::get_abi(app);
+                if (!vmAbi) {
+                    complete = false;
+                    incompleteReason = L"tile VM ABI missing in native category " + std::to_wstring(cat);
+                    break;
+                }
+                std::wstring an = GetAppNameByClass(vmAbi, cls);
+                if (an.empty()) {
+                    complete = false;
+                    incompleteReason = L"tile display name unreadable in native category " + std::to_wstring(cat) + L" class=" + cls;
+                    break;
+                }
+                if (obsByAbi.count(vmAbi)) continue; // same VM already observed
+                size_t idx = snapshot.apps.size();
+                snapshot.apps.push_back(AppObservation{an, cat, (uintptr_t)vmAbi});
+                obsVms.push_back(app);
+                obsByAbi[vmAbi] = idx;
+                s.appNames.push_back(an);
+                s.obsIndices.push_back(idx);
+            }
+            if (!complete) break;
+            snaps.push_back(std::move(s));
+        }
+
+        // ---- 2. Apps in our custom groups (moved out of native groups) ----
+        // They are still live apps; observing their VMs keeps them present in the
+        // registry and preserves their nativeCat fallback after several scans.
+        for (auto const& kv : g_customGroups) {
+            if (!complete) break;
+            wf::IInspectable grp = kv.second;
+            if (!grp) { complete = false; incompleteReason = L"custom group object missing"; break; }
+            void* gAbi = winrt::get_abi(grp);
+            void* appsRaw = nullptr;
+            if (g_getApps(gAbi, &appsRaw) != 0 || !appsRaw) {
+                complete = false;
+                incompleteReason = L"get_Apps failed for custom group";
+                break;
+            }
+            wf::IInspectable appsInsp{nullptr};
+            winrt::attach_abi(appsInsp, appsRaw);
+            auto appsVec = appsInsp.try_as<wfc::IVector<wf::IInspectable>>();
+            if (!appsVec) {
+                complete = false;
+                incompleteReason = L"Apps is not IVector<IInspectable> for custom group";
+                break;
+            }
+            uint32_t m = appsVec.Size();
+            for (uint32_t j = 0; j < m; j++) {
+                wf::IInspectable app = appsVec.GetAt(j);
+                if (!app) { complete = false; incompleteReason = L"null app element in custom group"; break; }
+                std::wstring cls = ClassOfObj(app);
+                if (!IsTileClass(cls)) continue;
+                void* vmAbi = winrt::get_abi(app);
+                if (!vmAbi) { complete = false; incompleteReason = L"tile VM ABI missing in custom group"; break; }
+                std::wstring an = GetAppNameByClass(vmAbi, cls);
+                if (an.empty()) {
+                    complete = false;
+                    incompleteReason = L"tile display name unreadable in custom group class=" + cls;
+                    break;
+                }
+                if (obsByAbi.count(vmAbi)) continue; // already observed in native category
+                int preservedCat = PreserveNativeCatLocked((uintptr_t)vmAbi, an);
+                snapshot.apps.push_back(AppObservation{an, preservedCat, (uintptr_t)vmAbi});
+                obsVms.push_back(app);
+                obsByAbi[vmAbi] = snapshot.apps.size() - 1;
             }
         }
-        if (!s.name.empty()) g_nativeNames[cat] = s.name;
-        snaps.push_back(std::move(s));
+    } catch (hresult_error const& e) {
+        wchar_t buf[160];
+        swprintf(buf, 160, L"hresult 0x%08X during app enumeration", (unsigned)e.code().value);
+        complete = false;
+        incompleteReason = buf;
+    } catch (...) {
+        complete = false;
+        incompleteReason = L"unknown exception during app enumeration";
     }
+
+    if (!complete) {
+        Log(L"[apply] incomplete snapshot (%ls); registry/VM map unchanged, no absence counted", incompleteReason.c_str());
+        return;
+    }
+    if (snaps.empty()) {
+        Log(L"[apply] incomplete snapshot: no confirmable native categories; registry/VM map unchanged");
+        return;
+    }
+    if (snapshot.apps.empty()) {
+        Log(L"[apply] incomplete snapshot: zero observed apps in %d native categories; registry/VM map unchanged", (int)snaps.size());
+        return;
+    }
+
+    // ---- 3. Update registry from the complete snapshot ----
+    std::set<AppId> knownBefore;
+    size_t totalBefore = g_appRegistry.All().size();
+    for (auto const& kv : g_appRegistry.All()) knownBefore.insert(kv.first);
+    RegistryUpdate ru = g_appRegistry.Update(snapshot);
+    if (ru.observationIds.size() != snapshot.apps.size() || ru.observationIds.size() != obsVms.size()) {
+        Log(L"[apply] ERROR registry observationIds mismatch obs=%d apps=%d vms=%d; VM map not replaced",
+            (int)ru.observationIds.size(), (int)snapshot.apps.size(), (int)obsVms.size());
+        return;
+    }
+    std::map<AppId, wf::IInspectable> newVms;
+    bool mapOk = true;
+    std::wstring mapErr;
+    for (size_t i = 0; i < ru.observationIds.size(); i++) {
+        AppId id = ru.observationIds[i];
+        if (id == 0) { mapOk = false; mapErr = L"observation AppId is 0"; break; }
+        if (!FindPresentAppByIdLocked(id)) { mapOk = false; mapErr = L"observation AppId has no present entry"; break; }
+        if (newVms.find(id) != newVms.end()) { mapOk = false; mapErr = L"duplicate AppId for two observations"; break; }
+        if (!obsVms[i]) { mapOk = false; mapErr = L"observation VM is null"; break; }
+        if ((uintptr_t)winrt::get_abi(obsVms[i]) != snapshot.apps[i].vmKey) {
+            mapOk = false;
+            mapErr = L"observation VM ABI does not match vmKey";
+            break;
+        }
+        newVms.emplace(id, obsVms[i]);
+    }
+    if (!mapOk) {
+        Log(L"[apply] ERROR registry AppId->VM mapping invalid (%ls); VM map not replaced", mapErr.c_str());
+        return;
+    }
+
+    // Diagnostic events only in stage 2: renames/prunes are logged, never applied to config.
+    if (ru.anyChange) {
+        size_t addedCount = 0;
+        for (AppId id : ru.observationIds) if (!knownBefore.count(id)) addedCount++;
+        Log(L"[registry] snapshot apps=%d live=%d added=%d pruned=%d renamed=%d totalBefore=%d totalNow=%d",
+            (int)snapshot.apps.size(), (int)ru.liveOrder.size(), (int)addedCount, (int)ru.removedNames.size(),
+            (int)ru.renamed.size(), (int)totalBefore, (int)g_appRegistry.All().size());
+        for (auto const& rn : ru.renamed) {
+            Log(L"[registry] rename event (diagnostic only): '%ls' -> '%ls'", rn.first.c_str(), rn.second.c_str());
+        }
+        for (auto const& rm : ru.removedNames) {
+            Log(L"[registry] pruned event (diagnostic only): '%ls'", rm.c_str());
+        }
+    }
+
+    // Validated mapping replaces the previous one; then convert observation indices to AppIds.
+    g_appVms.swap(newVms);
+    for (auto& s : snaps) {
+        s.appIds.clear();
+        for (size_t idx : s.obsIndices) s.appIds.push_back(ru.observationIds[idx]);
+    }
+    for (auto const& s : snaps) if (!s.name.empty()) g_nativeNames[s.catId] = s.name;
 
     {
         static std::wstring lastSig;
@@ -663,11 +919,11 @@ static void ApplyPass() {
     // 记录「被配置改动过」的分组：只有这些卡片的 ItemsSource 需要由本 DLL 接管
     {
         g_dirtyKeys.clear();
-        for (auto const& an : g_appOrder) {
-            auto it = g_apps.find(an);
-            int nc = (it != g_apps.end()) ? it->second.nativeCat : -1;
-            std::wstring dest = EffectiveDest(an);
-            std::wstring nat = nc >= 0 ? KeyForCat(nc) : std::wstring();
+        for (AppId id : g_appRegistry.PresentOrder()) {
+            AppEntry const* e = FindPresentAppByIdLocked(id);
+            if (!e) continue;
+            std::wstring dest = EffectiveDestForEntryLocked(*e);
+            std::wstring nat = e->nativeCat >= 0 ? KeyForCat(e->nativeCat) : std::wstring();
             if (dest.empty() || dest == nat) continue;
             g_dirtyKeys.insert(dest);
             if (!nat.empty()) g_dirtyKeys.insert(nat);
@@ -677,11 +933,9 @@ static void ApplyPass() {
 
     // 1) 修正原生分组应用列表
     for (auto& s : snaps) {
-        std::wstring key = KeyForCat(s.catId);
-        std::vector<std::wstring> desired;
-        for (auto const& an : g_appOrder) if (EffectiveDest(an) == key) desired.push_back(an);
-        if (s.appNames != desired) {
-            Log(L"[apply] native cat=%d '%ls' apps %d -> %d", s.catId, s.name.c_str(), (int)s.appNames.size(), (int)desired.size());
+        std::vector<AppId> desired = DesiredAppIdsForNativeLocked(s.catId);
+        if (s.appIds != desired) {
+            Log(L"[apply] native cat=%d '%ls' apps %d -> %d", s.catId, s.name.c_str(), (int)s.appIds.size(), (int)desired.size());
             SetGroupApps(s.abi, desired, true);
         }
     }
@@ -702,7 +956,7 @@ static void ApplyPass() {
     // 3) 确保自定义分组存在且应用一致
     for (auto& c : g_cfg.customs) {
         std::wstring key = CustomKey(c.id);
-        std::vector<std::wstring> desired = DesiredAppsForCustom(c);
+        std::vector<AppId> desired = DesiredAppIdsForCustomLocked(c);
         auto it = g_customGroups.find(key);
         if (it != g_customGroups.end()) {
             void* abi = winrt::get_abi(it->second);
@@ -723,14 +977,13 @@ static void ApplyPass() {
             Log(L"[apply] created custom group '%ls' key=%ls apps=%d abi=%p", c.name.c_str(), key.c_str(), (int)desired.size(), abi);
         } else {
             void* abi = winrt::get_abi(it->second);
-            std::vector<std::pair<std::wstring, void*>> cur;
+            std::vector<std::pair<AppId, void*>> cur;
             ReadGroupApps(abi, cur);
             bool same = cur.size() == desired.size();
             if (same) {
                 for (size_t k = 0; k < cur.size(); k++) {
                     if (cur[k].first != desired[k]) { same = false; break; }
-                    auto ita = g_apps.find(desired[k]);
-                    void* want = ita != g_apps.end() && ita->second.vm ? winrt::get_abi(ita->second.vm) : nullptr;
+                    void* want = VmAbiForAppIdLocked(desired[k]);
                     if (cur[k].second != want) { same = false; break; }
                 }
             }
@@ -804,17 +1057,16 @@ static bool UpdateBadge(wux::FrameworkElement badge, std::wstring const& iconPat
 //   2) 改动过的分组才逐个补齐槽位，并且始终复用原生「堆叠」集合对象（自建集合模板不认）；
 //   3) Hook 原生 UpdateCategoryGroupsAsync 的协程 Resume，在重建返回后的同一 UI 工作项里
 //      立刻补回改动，渲染前已恢复，因此不再出现可见闪动。
-static std::vector<std::wstring> DesiredNamesFor(std::wstring const& key) {
-    std::vector<std::wstring> names;
+static std::vector<AppId> DesiredAppIdsFor(std::wstring const& key) {
+    std::vector<AppId> ids;
     if (IsCustomKey(key)) {
         auto* c = FindCustomByKey(key);
-        if (c) names = DesiredAppsForCustom(*c);
+        if (c) ids = DesiredAppIdsForCustomLocked(*c);
     } else {
         int catId = (key.size() > 4) ? _wtoi(key.c_str() + 4) : -1;
-        std::wstring wantKey = KeyForCat(catId);
-        for (auto const& an : g_appOrder) if (EffectiveDest(an) == wantKey) names.push_back(an);
+        ids = DesiredAppIdsForNativeLocked(catId);
     }
-    return names;
+    return ids;
 }
 
 static void ClearVector(wfc::IObservableVector<wf::IInspectable> const& v) {
@@ -823,17 +1075,17 @@ static void ClearVector(wfc::IObservableVector<wf::IInspectable> const& v) {
 
 static void SyncCardItems(wuxc::ItemsControl ic, void* groupAbi, std::wstring const& key) {
     (void)groupAbi;
-    std::vector<std::wstring> wantNames;
+    std::vector<AppId> wantIds;
     std::vector<wf::IInspectable> want;
     bool dirty = false;
     {
         std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
         dirty = g_dirtyKeys.count(key) > 0;
         if (!dirty) return;
-        wantNames = DesiredNamesFor(key);
-        for (auto const& nm : wantNames) {
-            auto it = g_apps.find(nm);
-            if (it != g_apps.end() && it->second.vm) want.push_back(it->second.vm);
+        wantIds = DesiredAppIdsFor(key);
+        for (AppId id : wantIds) {
+            wf::IInspectable vm = VmForAppIdLocked(id);
+            if (vm) want.push_back(vm);
         }
     }
     auto src = ic.ItemsSource();
@@ -1032,8 +1284,9 @@ static void AddAppToCategory(std::wstring const& app, std::wstring const& target
         }
         g_cfg.appDest[app] = targetKey;
     } else {
-        auto it = g_apps.find(app);
-        if (it != g_apps.end() && it->second.nativeCat >= 0 && KeyForCat(it->second.nativeCat) == targetKey) g_cfg.appDest.erase(app);
+        // Config is keyed by display name; compatibility fallback uses the first present same-name app.
+        AppEntry const* e = FindPresentAppByNameFirstLocked(app);
+        if (e && e->nativeCat >= 0 && KeyForCat(e->nativeCat) == targetKey) g_cfg.appDest.erase(app);
         else g_cfg.appDest[app] = targetKey;
     }
     Log(L"[cfg] AddApp '%ls' -> %ls", app.c_str(), targetKey.c_str());
@@ -1370,8 +1623,8 @@ static void ShowAddAppsDialog(std::wstring key) {
     std::vector<std::wstring> candidates;
     {
         std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
-        for (auto const& n : g_appOrder) {
-            if (EffectiveDest(n) != key) candidates.push_back(n);
+        for (auto const& n : PresentUniqueNamesLocked()) {
+            if (EffectiveDestByNameLocked(n) != key) candidates.push_back(n);
         }
     }
     std::sort(candidates.begin(), candidates.end());
@@ -1424,7 +1677,7 @@ static void ShowRemoveAppsDialog(std::wstring key) {
     std::vector<std::wstring> members;
     {
         std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
-        for (auto const& n : g_appOrder) if (EffectiveDest(n) == key) members.push_back(n);
+        for (auto const& n : PresentUniqueNamesLocked()) if (EffectiveDestByNameLocked(n) == key) members.push_back(n);
     }
     std::sort(members.begin(), members.end());
     if (members.empty()) {
@@ -2030,7 +2283,7 @@ static void HandleGridCtx(wchar_t const* tag, void* argsPtr) {
                 std::wstring key;
                 {
                     std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
-                    key = EffectiveDest(app);
+                    key = EffectiveDestByNameLocked(app);
                 }
                 if (!key.empty()) ArmNativeMenuCtx(key, app);
             }
@@ -2318,7 +2571,7 @@ static void LogStateSummary() {
     {
         std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
         wchar_t buf[256];
-        swprintf(buf, 256, L"native=%d apps=%d customs=%d ", (int)g_nativeNames.size(), (int)g_appOrder.size(), (int)g_cfg.customs.size());
+        swprintf(buf, 256, L"native=%d apps=%d customs=%d ", (int)g_nativeNames.size(), (int)g_appRegistry.PresentCount(), (int)g_cfg.customs.size());
         s = buf;
         for (auto const& kv : g_nativeNames) {
             swprintf(buf, 256, L"[cat:%d='%ls'] ", kv.first, kv.second.c_str());
@@ -2576,8 +2829,8 @@ static void ResetRuntimeStateForInit() {
     g_implByInner.clear();
     g_dirtyKeys.clear();
     g_nativeNames.clear();
-    g_apps.clear();
-    g_appOrder.clear();
+    g_appRegistry.Clear();
+    g_appVms.clear();
     g_activeMenu = nullptr;
     g_pendingDialogOp = nullptr;
     g_currentDialog = nullptr;

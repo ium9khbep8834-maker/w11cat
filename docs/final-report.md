@@ -1,5 +1,7 @@
 # Windows 11 原生开始菜单 Category 视图自定义管理 — 最终报告
 
+> **文档状态（2026-12-30，v1.0.1）**：本文是 v1.0.0 之前的原始设计与验收记录，保留作为历史参考。文中“开机自启未实现计划任务”“待验证项”等表述已被后续版本取代；当前行为与安全边界以 [README](../README.md) 和 [docs/security-audit-report.md](security-audit-report.md) 为准。
+
 日期：2026-12-27　目标机：Windows 11 Pro 26H2 build 26300.10251 x64
 真实实现：`C:\Windows\SystemApps\MicrosoftWindows.Client.Core_cw5n1h2txyewy\StartMenu.dll`（2610.22004.400.0），宿主 `StartMenuExperienceHost.exe`
 
@@ -152,7 +154,7 @@ powershell -ExecutionPolicy Bypass -File tools\watch.ps1 -DllPath build\w11cat.d
 powershell -ExecutionPolicy Bypass -File tools\cycle.ps1 -DllPath build\w11cat.dll
 ```
 
-> 注：本机未实现服务/计划任务自启动；如需开机生效，可将 `watch.ps1` 放入启动项（未实测）。
+> 注（历史记录）：v1.0.0 起开机自启已改由 `tools/install.ps1` 注册当前用户计划任务 `w11cat`（登录 45 秒后启动无窗口注入器 `w11cat-watch.exe`，每 3 分钟自检），不再使用启动项里的 `watch.ps1`；详见 README。
 
 ### 右键菜单
 

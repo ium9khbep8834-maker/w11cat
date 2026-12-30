@@ -1,8 +1,11 @@
 """Query dumped symbols. Usage: python syms.py <regex> [file] [--all]"""
+import os
 import re
 import sys
 
-DEFAULT = r"D:\Documents\Trae-CN\temp_20261226_02\research\symbols\StartMenu.functions.txt"
+# Function dump produced by tools/pdb_symbols.py; override with positional file or W11CAT_FUNCS.
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT = os.environ.get("W11CAT_FUNCS", os.path.join(REPO_ROOT, "research", "symbols", "StartMenu.functions.txt"))
 
 
 def load(path):

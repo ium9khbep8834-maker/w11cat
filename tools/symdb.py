@@ -2,10 +2,13 @@
 
 Usage: python symdb.py <regex> [--tag N] [--all] [--file path]
 """
+import os
 import re
 import sys
 
-DEFAULT = r"D:\Documents\Trae-CN\temp_20261226_02\research\symbols\StartMenu.symbols.txt"
+# Symbol dump produced by tools/pdb_symbols.py; override with --file or W11CAT_SYMBOLS.
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT = os.environ.get("W11CAT_SYMBOLS", os.path.join(REPO_ROOT, "research", "symbols", "StartMenu.symbols.txt"))
 
 
 def load(path):

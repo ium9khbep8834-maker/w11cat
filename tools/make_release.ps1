@@ -1,5 +1,5 @@
 param(
-    [string]$Version = '1.0.0',
+    [string]$Version = '1.0.1',
     [switch]$UpdateMetadata,
     [string]$SourceCommit = '',
     [switch]$RequireSignature,
@@ -118,7 +118,7 @@ if ($git) {
 if ($tracked.Count -eq 0) { throw 'No tracked files (git ls-files returned empty)' }
 $fileList = New-Object System.Collections.Generic.List[string]
 foreach ($rel in ($tracked | Sort-Object)) {
-    if ($rel -notmatch '^(README\.md|LICENSE|dist/|docs/|release/|src/|third_party/|tools/|ci/|\.github/|\.gitignore$)') { continue }
+    if ($rel -notmatch '^(README\.md|SECURITY\.md|LICENSE|dist/|docs/|release/|src/|tests/|third_party/|tools/|ci/|\.github/|\.gitignore$|\.gitattributes$)') { continue }
     $full = Join-Path $root ($rel -replace '/', '\')
     if (Test-Path -LiteralPath $full -PathType Leaf) { [void]$fileList.Add($rel) }
 }

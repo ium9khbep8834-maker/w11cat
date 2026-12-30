@@ -1,5 +1,7 @@
 # Windows 11 原生开始菜单 Category 视图深度扩展 — 研究日志
 
+> **说明（v1.0.1）**：第 14 节记录的“一键安装命令内置第三方代理镜像测速/下载”方案已在 v1.0.0 安全加固中**废止**（现仅从官方 GitHub Release 固定版本下载并校验 SHA-256），该节仅作历史记录保留。文中出现的 `C:\Users\Administrator\...` 等路径为当时开发机环境，不代表当前仓库依赖。
+
 > 记录已通过实验验证的事实、从源码/符号推导的结论、以及待验证假设。
 
 ## 0. 测试环境（已验证）
@@ -17,7 +19,7 @@
 工具链（本机现装）：
 - `D:\VS2022BT`（VS 2022 Build Tools，MSVC 14.44.35207 + Windows SDK 10.0.26100 + LLVM/clang-cl）
 - `tools/build.ps1`：免 vcvars 的 MSVC 构建脚本（PowerShell 设置 INCLUDE/LIB 后调用 cl.exe）
-- Python：`C:\Users\Administrator\AppData\Local\Python\bin\python.exe`（已装 pefile / capstone / ziglang）
+- Python：本机安装的 `python.exe`（已装 pefile / capstone / ziglang）
 - 注入器：`tools/inject.ps1`（CreateRemoteThread + LoadLibraryW），已成功注入 StartMenuExperienceHost.exe
 - UI 自动化：`tools/ui.ps1`（SendInput 键盘/鼠标；屏幕 1680x1050）
 - 符号分析：`tools/pdb_symbols.py`（下载 PDB + dbghelp 枚举）、`tools/disasm.py`（带符号/字符串注解的反汇编）、`tools/symdb.py`、`tools/syms.py`
@@ -530,7 +532,7 @@ XAML: GridView(ItemsWrapGrid) → GridViewItem(dc=AllAppsGroupViewModel)
 - 本机切回正式版：停止 `F:\w11cat-debug\dist\w11cat-watch.exe` → 新版 `dist\w11cat.dll` 部署到 `%LOCALAPPDATA%\w11cat\` → 重新启用计划任务 `w11cat` 并注入 → 确认宿主只加载 `%LOCALAPPDATA%\w11cat\w11cat.dll`（哈希与发布 dist 一致），且调试通道脚本不再得到响应。
 - 正式版版本号：1.0.0（发布基线），远端仓库仍为单根提交、仅 `master` 分支。
 
-## 14. 一键安装命令内置下载线路测速（2026-12-29 晚）
+## 14. 一键安装命令内置下载线路测速（2026-12-29 晚）【已废弃】
 
 README 一键安装命令改为：先并行检测「GitHub 直连 + 国内镜像」延时 → 打印各线路结果 → 选择延时最低线路下载 → 校验 zip 后解压安装。
 

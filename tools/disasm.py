@@ -6,6 +6,7 @@ Examples:
   python disasm.py StartMenu.dll 11DDC0
 """
 import bisect
+import os
 import re
 import struct
 import sys
@@ -13,7 +14,9 @@ import sys
 import capstone
 import pefile
 
-SYMFILE = r"D:\Documents\Trae-CN\temp_20261226_02\research\symbols\StartMenu.symbols.txt"
+# Symbol dump produced by tools/pdb_symbols.py; override with --symfile or W11CAT_SYMBOLS.
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SYMFILE = os.environ.get("W11CAT_SYMBOLS", os.path.join(REPO_ROOT, "research", "symbols", "StartMenu.symbols.txt"))
 
 
 def load_pe(path):

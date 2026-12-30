@@ -1,27 +1,27 @@
 {
     "product":  "w11cat",
-    "version":  "1.0.0",
-    "releaseTag":  "v1.0.0",
-    "sourceCommit":  "d75f98a3858f8cfa919b503f39eec111c7e1f895",
-    "builtAtUtc":  "2026-12-29T16:42:57Z",
+    "version":  "1.0.1",
+    "releaseTag":  "v1.0.1",
+    "sourceCommit":  "49b9de892e9f68693bc42bd9b5ec2faba692dba4",
+    "builtAtUtc":  "2026-12-30T05:41:06Z",
     "toolchain":  {
                       "zig":  "0.15.2",
                       "windowsSdk":  "10.0.22621.0",
                       "cppwinrt":  "Windows SDK 10.0.22621.0",
                       "minhook":  {
                                       "version":  "vendored snapshot",
-                                      "filesDigestSha256":  "2fecc858e62de68b7b237f15d6fab05524c7498de64498c00c584ad0c24d8831"
+                                      "filesDigestSha256":  "a4fe77ecf422ce081e215e137cae9dbe7a79889211f0aa2fd5664f8a7f157686"
                                   }
                   },
     "buildArgs":  "-target x86_64-windows-gnu -std=c++20 -O2 -shared -DUNICODE -D_UNICODE (see tools/build_zig.ps1)",
     "artifacts":  {
                       "w11cat.dll":  {
-                                         "sha256":  "a746f0899d520b74abff14a3e55cee0cb81b14e0154f148e9dffbc9511afae4c",
-                                         "size":  780288
+                                         "sha256":  "56d30945d61b6f08e6857af2f6ac79c5c9596b49522b954222ab1de14a607e92",
+                                         "size":  792576
                                      },
                       "w11cat-watch.exe":  {
-                                               "sha256":  "dd265ba69162bab787ff75768f9d9063f77c4eebf63e092c9bef1b540b3e7b7f",
-                                               "size":  432128
+                                               "sha256":  "624f853c9a81a09db62216d90367db1fdb305434b81f5b99f2c521b36a7905b7",
+                                               "size":  433152
                                            }
                   },
     "signature":  {
@@ -32,5 +32,5 @@
                       "publisherThumbprint":  "",
                       "note":  "Unsigned release: no trusted code-signing certificate configured; integrity enforced by SHA-256 release metadata and embedded watcher hash"
                   },
-    "requiresDllSha256":  "a746f0899d520b74abff14a3e55cee0cb81b14e0154f148e9dffbc9511afae4c"
+    "requiresDllSha256":  "56d30945d61b6f08e6857af2f6ac79c5c9596b49522b954222ab1de14a607e92"
 }

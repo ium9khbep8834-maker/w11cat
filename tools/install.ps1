@@ -169,27 +169,40 @@ try {
     Step 5 '部署文件（事务性替换，失败自动回滚）'
     # 5a. 只结束经身份确认属于本安装的 watcher（路径 / 本目录 watch.state + 进程启动时间）；
     #     无法确认归属的同名进程一律保留并记录，不再按进程名推断。
-    $wStop = Stop-W11CatWatchers -InstallDir $InstallDir
+    $wGate = Invoke-W11CatPreDeployWatcherStop -InstallDir $InstallDir
+    $wStop = $wGate.Stop
     foreach ($s in @($wStop.Stopped)) {
         Ok ("已结束本安装的 watcher 进程（pid=" + $s.Pid + "，依据 " + $s.Evidence + "）")
         Write-InstallLog -Dir $installLogDir -Message ("stopped watcher pid=" + $s.Pid + " evidence=" + $s.Evidence)
     }
     foreach ($f in @($wStop.Failed)) { Warn ("结束 watcher 失败：" + $f); Write-InstallLog -Dir $installLogDir -Message ("stop watcher failed: " + $f) }
-    if (@($wStop.Failed).Count -gt 0) {
-        # 本安装的 watcher 在超时内仍未确认退出：停止文件部署，避免在旧注入器仍运行时替换其文件
-        $msg = "本安装的 watcher 未能确认退出，已停止文件部署（不会在旧注入器仍运行时替换文件）：" + (@($wStop.Failed) -join '；')
-        Write-InstallLog -Dir $installLogDir -Message ("install ABORTED: watcher stop failed: " + (@($wStop.Failed) -join ' | '))
+    if (-not $wGate.Ok) {
+        # 本安装的 watcher 未能确认退出（结束失败/超时仍存活/进程查询失败）：停止文件部署，
+        # 避免在旧注入器仍运行时替换其文件。
+        $msg = "无法确认本安装的 watcher 已退出，已停止文件部署（不会在旧注入器仍运行时替换文件）：" + (@($wGate.Blocking) -join '；')
+        Write-InstallLog -Dir $installLogDir -Message ("install ABORTED: watcher stop not confirmed: " + (@($wGate.Blocking) -join ' | '))
         throw $msg
     }
     foreach ($u in @($wStop.Unknown)) {
         Warn ("发现无法确认归属的 w11cat-watch 进程（pid=" + $u.Pid + "），已保留不结束")
         Write-InstallLog -Dir $installLogDir -Message ("kept unconfirmed w11cat-watch pid=" + $u.Pid + " reason=" + $u.Reason)
     }
-    # 旧版 watch.ps1 由 PowerShell 拉起：按完整命令行里本安装 watch.ps1 路径确认归属
+    # 旧版 watch.ps1 由 PowerShell 拉起：按完整命令行里本安装 watch.ps1 路径确认归属；
+    # 进程查询失败时同样停止部署（不能把查询失败当成“没有旧 watcher”）。
     $watcherCmd = Join-Path $InstallDir 'watch.ps1'
     $legacyStopped = 0
-    $legacyProcs = Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and ($_.CommandLine -like '*watch.ps1*') -and ($_.CommandLine.IndexOf($watcherCmd, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) }
+    $legacyProcs = @()
+    $legacyQueryError = ''
+    try {
+        $legacyProcs = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction Stop |
+            Where-Object { $_.CommandLine -and ($_.CommandLine -like '*watch.ps1*') -and ($_.CommandLine.IndexOf($watcherCmd, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) })
+    } catch {
+        $legacyQueryError = $_.Exception.Message
+    }
+    if ($legacyQueryError) {
+        Write-InstallLog -Dir $installLogDir -Message ("install ABORTED: legacy watcher process query failed: " + $legacyQueryError)
+        throw ("无法确认旧版 PowerShell watcher 是否退出（进程查询失败），已停止文件部署：" + $legacyQueryError)
+    }
     foreach ($lp in @($legacyProcs)) { Stop-Process -Id $lp.ProcessId -Force -ErrorAction SilentlyContinue; $legacyStopped++ }
     if ($legacyStopped -gt 0) { Ok ("已结束 " + $legacyStopped + " 个旧版 PowerShell watcher 进程") }
 
@@ -233,16 +246,19 @@ try {
         }
         $hashesMap['w11cat.dll'] = $expectedDll
         $hashesMap['w11cat-watch.exe'] = $expectedWatch
+        # Record SHA-256 for every deployed file so future residue/snapshot checks can
+        # prove ownership of scripts/manifests too (old markers only had the binaries).
+        $artifactHashes = [ordered]@{}
+        foreach ($f in $deployList) {
+            $artifactHashes[$f.Name] = @{ sha256 = (Get-FileSha256Hex -Path $f.Src) }
+        }
         $markerObj = [ordered]@{
             product = 'w11cat'
             version = $version
             installDir = $InstallDir
             installedAt = (Get-Date).ToString('o')
             sourceCommit = $sourceCommit
-            artifacts = [ordered]@{
-                'w11cat.dll' = @{ sha256 = $expectedDll }
-                'w11cat-watch.exe' = @{ sha256 = $expectedWatch }
-            }
+            artifacts = $artifactHashes
         }
         $markerPath = Join-Path $markerDir 'install.json'
         [System.IO.File]::WriteAllText($markerPath, ($markerObj | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($false)))

@@ -299,17 +299,64 @@ function Read-InstallMarker {
 
 function Test-InstallDirOwned {
     param([Parameter(Mandatory=$true)][string]$InstallDir)
-    $m = Read-InstallMarker -InstallDir $InstallDir
-    if ($null -eq $m) { return $false }
-    if ([string]$m.product -ne 'w11cat') { return $false }
-    if (-not $m.installDir) { return $false }
+    $info = Get-InstallMarkerInfo -InstallDir $InstallDir
+    return ($info.State -eq 'valid')
+}
+
+# Detailed marker state: distinguishes "install.json does not exist" from
+# "exists but corrupt/unreadable/foreign". Only 'absent' proves that no
+# installation marker is present; 'invalid'/'mismatch' are unknown states.
+function Get-InstallMarkerInfo {
+    param([Parameter(Mandatory=$true)][string]$InstallDir)
+    $markerPath = Join-Path $InstallDir 'install.json'
+    if (-not (Test-Path -LiteralPath $markerPath)) {
+        return [pscustomobject]@{ State = 'absent'; Marker = $null; Error = '' }
+    }
+    if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) {
+        return [pscustomobject]@{ State = 'invalid'; Marker = $null; Error = 'install.json is not a regular file' }
+    }
     try {
+        $info = Get-Item -LiteralPath $markerPath -ErrorAction Stop
+        if ($info.Length -gt 65536) {
+            return [pscustomobject]@{ State = 'invalid'; Marker = $null; Error = 'install.json is too large' }
+        }
+        $text = [System.IO.File]::ReadAllText($markerPath, [System.Text.Encoding]::UTF8)
+        $m = $text | ConvertFrom-Json -ErrorAction Stop
+        if ($null -eq $m) {
+            return [pscustomobject]@{ State = 'invalid'; Marker = $null; Error = 'install.json is empty' }
+        }
+        if ([string]$m.product -ne 'w11cat') {
+            return [pscustomobject]@{ State = 'mismatch'; Marker = $null; Error = 'install.json product mismatch' }
+        }
+        if (-not $m.installDir) {
+            return [pscustomobject]@{ State = 'mismatch'; Marker = $null; Error = 'install.json installDir missing' }
+        }
         $a = [System.IO.Path]::GetFullPath([string]$m.installDir).TrimEnd('\')
         $b = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
-        return ($a -ieq $b)
+        if ($a -ine $b) {
+            return [pscustomobject]@{ State = 'mismatch'; Marker = $null; Error = 'install.json installDir mismatch' }
+        }
+        return [pscustomobject]@{ State = 'valid'; Marker = $m; Error = '' }
     } catch {
-        return $false
+        return [pscustomobject]@{ State = 'invalid'; Marker = $null; Error = $_.Exception.Message }
     }
+}
+
+# Classifies the installed state of a directory:
+#   none          install.json truly absent and no w11cat binaries present
+#   installed     valid install.json marker (binaries may or may not be present)
+#   unknown       marker exists but is corrupt / unreadable / wrong identity,
+#                 or binaries exist without a marker (never treated as 'none')
+function Get-W11CatInstalledStateKind {
+    param([Parameter(Mandatory=$true)][string]$InstallDir)
+    $mi = Get-InstallMarkerInfo -InstallDir $InstallDir
+    if ($mi.State -eq 'absent') {
+        if (Test-Path -LiteralPath (Join-Path $InstallDir 'w11cat.dll') -PathType Leaf) { return 'unknown' }
+        if (Test-Path -LiteralPath (Join-Path $InstallDir 'w11cat-watch.exe') -PathType Leaf) { return 'unknown' }
+        return 'none'
+    }
+    if ($mi.State -eq 'valid') { return 'installed' }
+    return 'unknown'
 }
 
 function Get-AuthenticodeInfo {
@@ -700,7 +747,8 @@ function Read-W11CatTxState {
         if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $null }
         $s = [IO.File]::ReadAllText($p, [Text.Encoding]::UTF8) | ConvertFrom-Json
         if ($null -eq $s -or -not $s.phase) { return $null }
-        if (-not ($s.PSObject.Properties.Name -contains 'files')) { $s | Add-Member -NotePropertyName files -NotePropertyValue @() -Force }
+        # Do NOT synthesize a missing 'files' property: callers must detect and
+        # reject a manifest that is absent instead of treating it as an empty list.
         return $s
     } catch { return $null }
 }
@@ -743,15 +791,90 @@ function New-W11CatTransaction {
     return [pscustomobject]@{ Dir = $tx; State = $state }
 }
 
+# Validates the transaction manifest (state.files) and its consistency with the
+# backup directory (old\). Returns Ok=$false with explicit reasons when the manifest
+# is missing, malformed, duplicated, has invalid names/hashes, or when old\ holds
+# unregistered entries. Callers must keep the whole transaction directory on failure.
+function Get-W11CatTxManifestProblems {
+    param([Parameter(Mandatory=$true)]$State, [Parameter(Mandatory)][string]$TxDir)
+    $problems = New-Object System.Collections.ArrayList
+    $names = @($State.PSObject.Properties.Name)
+    $hasFiles = ($names -contains 'files')
+    if (-not $hasFiles) {
+        [void]$problems.Add('manifest missing files property')
+        return [pscustomobject]@{ Ok = $false; Problems = @($problems); Records = @(); HasFilesProperty = $false }
+    }
+    $raw = $State.files
+    if ($null -eq $raw) {
+        [void]$problems.Add('manifest files is null')
+        return [pscustomobject]@{ Ok = $false; Problems = @($problems); Records = @(); HasFilesProperty = $true }
+    }
+    if ($raw -isnot [System.Array]) {
+        [void]$problems.Add('manifest files is not an array')
+        return [pscustomobject]@{ Ok = $false; Problems = @($problems); Records = @(); HasFilesProperty = $true }
+    }
+    $records = @($raw)
+    $seen = @{}
+    $existedNames = @{}
+    $idx = 0
+    foreach ($f in $records) {
+        $idx++
+        if ($null -eq $f) { [void]$problems.Add('record ' + $idx + ' is null'); continue }
+        $pnames = @($f.PSObject.Properties.Name)
+        foreach ($req in @('name', 'existed', 'preSha', 'newSha')) {
+            if ($pnames -notcontains $req) { [void]$problems.Add('record ' + $idx + ' missing field ' + $req) }
+        }
+        $name = ''
+        if ($pnames -contains 'name') { $name = [string]$f.name }
+        if (-not $name) { [void]$problems.Add('record ' + $idx + ' has empty name') }
+        elseif ($name -match '[\\/:]' -or $name -eq '.' -or $name -eq '..') { [void]$problems.Add('invalid manifest name: ' + $name) }
+        elseif ($seen.ContainsKey($name.ToLowerInvariant())) { [void]$problems.Add('duplicate manifest name: ' + $name) }
+        else { $seen[$name.ToLowerInvariant()] = $true }
+        if ($pnames -contains 'existed') {
+            if ($f.existed -isnot [bool]) { [void]$problems.Add('record ' + $name + ' field existed is not boolean') }
+        }
+        $newSha = ''
+        if ($pnames -contains 'newSha') { $newSha = [string]$f.newSha }
+        if (-not ($newSha -match '^[0-9a-fA-F]{64}$')) { [void]$problems.Add('record ' + $name + ' has invalid newSha') }
+        if (($pnames -contains 'existed') -and ($f.existed -is [bool]) -and $f.existed) {
+            $preSha = ''
+            if ($pnames -contains 'preSha') { $preSha = [string]$f.preSha }
+            if (-not ($preSha -match '^[0-9a-fA-F]{64}$')) { [void]$problems.Add('record ' + $name + ' has invalid preSha') }
+            if ($name) { $existedNames[$name.ToLowerInvariant()] = $true }
+        }
+    }
+    $oldDir = Join-Path $TxDir 'old'
+    if (Test-Path -LiteralPath $oldDir) {
+        if (-not (Test-Path -LiteralPath $oldDir -PathType Container)) {
+            [void]$problems.Add('backup path old is not a directory')
+        } else {
+            $entries = @(Get-ChildItem -LiteralPath $oldDir -Force -Recurse -ErrorAction SilentlyContinue)
+            foreach ($e in $entries) {
+                if ($e.PSIsContainer) { [void]$problems.Add('unregistered backup subdirectory: ' + $e.Name); continue }
+                if ($e.Attributes -band [IO.FileAttributes]::ReparsePoint) { [void]$problems.Add('reparse entry in backup: ' + $e.Name); continue }
+                if (-not $existedNames.ContainsKey($e.Name.ToLowerInvariant())) { [void]$problems.Add('unregistered backup file: ' + $e.Name) }
+            }
+        }
+    } else {
+        [void]$problems.Add('backup directory old is missing')
+    }
+    return [pscustomobject]@{ Ok = ($problems.Count -eq 0); Problems = @($problems); Records = @($records); HasFilesProperty = $true }
+}
+
 # Restores the state recorded BEFORE a transaction started. Idempotent: safe to call
 # again after a crash during the previous rollback because backups stay in old\.
 function Invoke-W11CatTxRollback {
     param([Parameter(Mandatory)][string]$InstallDir, [Parameter(Mandatory)][string]$TxDir, [Parameter(Mandatory)]$State)
+    $mp = Get-W11CatTxManifestProblems -State $State -TxDir $TxDir
+    if (-not $mp.Ok) {
+        $mf = @($mp.Problems | ForEach-Object { 'manifest invalid: ' + $_ })
+        return [pscustomobject]@{ Ok = $false; Restored = @(); Removed = @(); Unchanged = @(); Failed = @($mf) }
+    }
     $restored = New-Object System.Collections.ArrayList
     $removed = New-Object System.Collections.ArrayList
     $unchanged = New-Object System.Collections.ArrayList
     $failed = New-Object System.Collections.ArrayList
-    foreach ($f in @($State.files)) {
+    foreach ($f in @($mp.Records)) {
         $name = [string]$f.name
         if (-not $name -or $name -match '[\\/:]' -or $name -eq '.' -or $name -eq '..') {
             [void]$failed.Add(('invalid manifest name: ' + $name)); continue
@@ -793,10 +916,9 @@ function Invoke-W11CatTxRollback {
 # in an unknown/broken state".
 function Test-W11CatCurrentInstallSelfConsistent {
     param([Parameter(Mandatory)][string]$InstallDir)
-    $marker = $null
-    try { $marker = Read-InstallMarker -InstallDir $InstallDir } catch { $marker = $null }
-    if ($null -eq $marker) { return $false }
-    if (-not (Test-InstallDirOwned -InstallDir $InstallDir)) { return $false }
+    $mi = Get-InstallMarkerInfo -InstallDir $InstallDir
+    if ($mi.State -ne 'valid') { return $false }
+    $marker = $mi.Marker
     foreach ($n in @('w11cat.dll', 'w11cat-watch.exe')) {
         $sha = ''
         try { $sha = [string]$marker.artifacts.$n.sha256 } catch { $sha = '' }
@@ -808,17 +930,50 @@ function Test-W11CatCurrentInstallSelfConsistent {
     return $true
 }
 
-# True when the directory has NO installed w11cat marker or binaries at all (e.g. after an
-# uninstall that could not remove a locked backup dir). In that state a leftover Committed
-# transaction is only an orphaned backup; it is kept but cannot block a fresh install.
+# True ONLY when the directory has no install.json at all AND no w11cat binaries.
+# A marker that exists but is corrupt/truncated/wrong-identity is an UNKNOWN state
+# and must never be classified as "no installed state".
 function Test-W11CatNoInstalledState {
     param([Parameter(Mandatory)][string]$InstallDir)
-    $marker = $null
-    try { $marker = Read-InstallMarker -InstallDir $InstallDir } catch { $marker = $null }
-    if ($null -ne $marker) { return $false }
-    if (Test-Path -LiteralPath (Join-Path $InstallDir 'w11cat.dll') -PathType Leaf) { return $false }
-    if (Test-Path -LiteralPath (Join-Path $InstallDir 'w11cat-watch.exe') -PathType Leaf) { return $false }
-    return $true
+    return ((Get-W11CatInstalledStateKind -InstallDir $InstallDir) -eq 'none')
+}
+
+# Evaluates a Committed transaction against the current deployed files.
+# Verdict:
+#   verified    manifest valid and every deployed file matches newSha -> safe to clean backups
+#   superseded  deployed mismatch but current install is self-consistent -> older commit, keep backup
+#   orphaned    deployed mismatch and no installed state (marker truly absent, no binaries) -> keep backup
+#   invalid     manifest missing/empty/malformed or old\ has unregistered entries -> keep backup, error
+#   unknown     deployed mismatch in an unknown/broken install state (incl. corrupt marker) -> keep backup, error
+function Test-W11CatCommittedTransaction {
+    param([Parameter(Mandatory)][string]$InstallDir, [Parameter(Mandatory)][string]$TxDir, [Parameter(Mandatory)]$State)
+    $mp = Get-W11CatTxManifestProblems -State $State -TxDir $TxDir
+    if (-not $mp.HasFilesProperty) {
+        return [pscustomobject]@{ Verdict = 'invalid'; Problems = @('committed transaction has no file records (missing files property)'); ManifestProblems = @($mp.Problems); DeployedProblems = @() }
+    }
+    if (@($mp.Records).Count -eq 0) {
+        return [pscustomobject]@{ Verdict = 'invalid'; Problems = @('committed transaction has no file records'); ManifestProblems = @($mp.Problems); DeployedProblems = @() }
+    }
+    if (-not $mp.Ok) {
+        return [pscustomobject]@{ Verdict = 'invalid'; Problems = @($mp.Problems); ManifestProblems = @($mp.Problems); DeployedProblems = @() }
+    }
+    $deployed = New-Object System.Collections.ArrayList
+    foreach ($f in @($mp.Records)) {
+        $name = [string]$f.name
+        $target = Join-Path $InstallDir $name
+        if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { [void]$deployed.Add(($name + ': deployed file missing')); continue }
+        if ((Get-FileSha256Hex -Path $target) -ne ([string]$f.newSha).ToLowerInvariant()) { [void]$deployed.Add(($name + ': deployed hash mismatch')) }
+    }
+    if ($deployed.Count -eq 0) {
+        return [pscustomobject]@{ Verdict = 'verified'; Problems = @(); ManifestProblems = @(); DeployedProblems = @() }
+    }
+    if (Test-W11CatCurrentInstallSelfConsistent -InstallDir $InstallDir) {
+        return [pscustomobject]@{ Verdict = 'superseded'; Problems = @($deployed); ManifestProblems = @(); DeployedProblems = @($deployed) }
+    }
+    if (Test-W11CatNoInstalledState -InstallDir $InstallDir) {
+        return [pscustomobject]@{ Verdict = 'orphaned'; Problems = @($deployed); ManifestProblems = @(); DeployedProblems = @($deployed) }
+    }
+    return [pscustomobject]@{ Verdict = 'unknown'; Problems = @($deployed); ManifestProblems = @(); DeployedProblems = @($deployed) }
 }
 
 # Handles leftover transaction directories from an interrupted install/rollback.
@@ -842,42 +997,32 @@ function Invoke-W11CatTransactionRecovery {
             }
             $phase = [string]$st.phase
             if ($phase -eq 'Committed') {
-                # 'Committed' was written only after verification, but the deployed files may
-                # have changed since. Re-verify them against the recorded newSha before
-                # trusting the committed state: missing files or hash mismatches keep the
-                # backup and are reported as errors (never treated as a normal commit).
-                $problems = New-Object System.Collections.ArrayList
-                $records = @($st.files)
-                if ($records.Count -eq 0) {
-                    [void]$errors.Add(($d.Name + ': committed transaction has no file records, backup kept'))
+                # 'Committed' was written only after verification, but the deployed files and
+                # the transaction manifest/backups may have changed since. Re-verify before
+                # trusting the committed state: invalid/empty manifests, unregistered backup
+                # files, missing deployed files or hash mismatches keep the backup and are
+                # reported as errors (never treated as a normal commit).
+                $asm = Test-W11CatCommittedTransaction -InstallDir $InstallDir -TxDir $d.FullName -State $st
+                if ($asm.Verdict -eq 'superseded') {
+                    [void]$actions.Add(($d.Name + ': committed transaction superseded by a newer verified install (' + (@($asm.Problems) -join '; ') + '); backup kept, not deleted'))
+                    continue
+                }
+                if ($asm.Verdict -eq 'orphaned') {
+                    [void]$actions.Add(($d.Name + ': orphaned committed transaction backup kept (no installed marker/binaries present: ' + (@($asm.Problems) -join '; ') + ')'))
+                    continue
+                }
+                if ($asm.Verdict -ne 'verified') {
+                    $detail = @($asm.Problems) -join '; '
+                    if ($asm.Verdict -eq 'unknown') {
+                        [void]$errors.Add(($d.Name + ': committed transaction deployment state cannot be confirmed and installed state is unknown (install marker absent/corrupt/invalid; ' + $detail + '), backup kept'))
+                    } else {
+                        [void]$errors.Add(($d.Name + ': committed transaction is invalid or unconfirmable (' + $detail + '), backup kept'))
+                    }
                     [void]$pending.Add($d.FullName)
                     continue
                 }
-                foreach ($f in $records) {
-                    $name = [string]$f.name
-                    if (-not $name -or $name -match '[\\/:]' -or $name -eq '.' -or $name -eq '..') { [void]$problems.Add(('invalid manifest name: ' + $name)); continue }
-                    $target = Join-Path $InstallDir $name
-                    if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { [void]$problems.Add(($name + ': deployed file missing')); continue }
-                    if ((Get-FileSha256Hex -Path $target) -ne ([string]$f.newSha).ToLowerInvariant()) { [void]$problems.Add(($name + ': deployed hash mismatch')) }
-                }
-                if ($problems.Count -gt 0) {
-                    # Mismatch: never clean the backup. If the CURRENT installation is proven
-                    # complete and self-consistent (marker + dll/watcher hashes), this txn is
-                    # an older commit that a newer install legitimately superseded: keep the
-                    # backup, record it, and let the new install proceed.
-                    if (Test-W11CatCurrentInstallSelfConsistent -InstallDir $InstallDir) {
-                        [void]$actions.Add(($d.Name + ': committed transaction superseded by a newer verified install (' + ($problems -join '; ') + '); backup kept, not deleted'))
-                        continue
-                    }
-                    if (Test-W11CatNoInstalledState -InstallDir $InstallDir) {
-                        [void]$actions.Add(($d.Name + ': orphaned committed transaction backup kept (no installed marker/binaries present: ' + ($problems -join '; ') + ')'))
-                        continue
-                    }
-                    [void]$errors.Add(($d.Name + ': committed transaction does not match deployed files (' + ($problems -join '; ') + '), backup kept'))
-                    [void]$pending.Add($d.FullName)
-                    continue
-                }
-                # Deployed files match the recorded newSha: backups are stale copies only.
+                # Deployed files match the recorded newSha and manifest/backups are consistent:
+                # backups are stale copies only.
                 try { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop; [void]$actions.Add(($d.Name + ': committed transaction verified against deployed files and cleaned')) }
                 catch { [void]$actions.Add(($d.Name + ': committed transaction backup still locked, cleanup deferred')) }
                 continue
@@ -894,6 +1039,12 @@ function Invoke-W11CatTransactionRecovery {
                 continue
             }
             if ($phase -eq 'BackingUp' -or $phase -eq 'Deploying' -or $phase -eq 'Verifying' -or $phase -eq 'RolledBack' -or $phase -eq 'Failed') {
+                $mp = Get-W11CatTxManifestProblems -State $st -TxDir $d.FullName
+                if (-not $mp.Ok) {
+                    [void]$errors.Add(($d.Name + ': transaction manifest invalid for ' + $phase + ' phase (' + (@($mp.Problems) -join '; ') + '), backup kept'))
+                    [void]$pending.Add($d.FullName)
+                    continue
+                }
                 $rb = Invoke-W11CatTxRollback -InstallDir $InstallDir -TxDir $d.FullName -State $st
                 if ($rb.Ok) {
                     try {
@@ -916,20 +1067,21 @@ function Invoke-W11CatTransactionRecovery {
     return [pscustomobject]@{ Ok = ($errors.Count -eq 0); Actions = @($actions); Errors = @($errors); PendingDirs = @($pending) }
 }
 
-# Collects trusted hashes for w11cat binaries from the CURRENT install dir (marker,
-# SHA256SUMS.txt, release.json). This is only evidence for residue ownership checks.
+# Collects trusted hashes for w11cat artifacts from the CURRENT install dir.
+# New-format install.json records hashes for every deployed file; old-format markers
+# only record the two binaries (scripts then have NO trusted hash and residue dirs
+# containing them are kept, never deleted by name alone).
 function Get-W11CatTrustedArtifactHashes {
     param([Parameter(Mandatory)][string]$InstallDir)
     $trusted = @{}
-    $marker = $null
-    try {
-        $mp = Join-Path $InstallDir 'install.json'
-        if (Test-Path -LiteralPath $mp -PathType Leaf) { $marker = [IO.File]::ReadAllText($mp, [Text.Encoding]::UTF8) | ConvertFrom-Json }
-    } catch { $marker = $null }
-    if ($marker -and ([string]$marker.product -eq 'w11cat')) {
-        foreach ($n in @('w11cat.dll', 'w11cat-watch.exe')) {
+    $known = @('w11cat.dll', 'w11cat-watch.exe', 'watch.ps1', 'uninstall.ps1', 'security-common.ps1', 'SHA256SUMS.txt', 'release.json')
+    $mi = Get-InstallMarkerInfo -InstallDir $InstallDir
+    if ($mi.State -eq 'valid' -and $mi.Marker.artifacts) {
+        foreach ($prop in @($mi.Marker.artifacts.PSObject.Properties)) {
+            $n = [string]$prop.Name
+            if ($known -notcontains $n) { continue }
             $sha = ''
-            try { $sha = [string]$marker.artifacts.$n.sha256 } catch { $sha = '' }
+            try { $sha = [string]$prop.Value.sha256 } catch { $sha = '' }
             if ($sha -match '^[0-9a-fA-F]{64}$') {
                 if (-not $trusted.ContainsKey($n)) { $trusted[$n] = @{} }
                 $trusted[$n][$sha.ToLowerInvariant()] = $true
@@ -987,32 +1139,37 @@ function Test-W11CatOwnedResidueDir {
         if ($e.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
         if ($known -notcontains $e.Name) { return $false }
     }
-    # Evidence A: self-consistent snapshot (valid install.json + matching artifact hashes)
+    # Evidence A: self-consistent snapshot (valid w11cat install.json for this install dir
+    # whose recorded artifact hashes cover EVERY file in the directory; install.json itself
+    # is the validated identity root). At least one verified binary must be present.
+    # A file without a recorded hash (e.g. scripts under an old-format marker) fails.
     $snapMarker = Join-Path $Dir 'install.json'
     if (Test-Path -LiteralPath $snapMarker -PathType Leaf) {
         try {
-            $m = [IO.File]::ReadAllText($snapMarker, [Text.Encoding]::UTF8) | ConvertFrom-Json
-            if (([string]$m.product -eq 'w11cat') -and (([string]$m.installDir) -ieq $InstallDir)) {
-                $ok = $true
-                $any = $false
-                foreach ($n in @('w11cat.dll', 'w11cat-watch.exe')) {
-                    $sha = ''
-                    try { $sha = [string]$m.artifacts.$n.sha256 } catch { $sha = '' }
-                    $fp = Join-Path $Dir $n
-                    if (Test-Path -LiteralPath $fp -PathType Leaf) {
-                        $any = $true
-                        if (-not ($sha -match '^[0-9a-fA-F]{64}$')) { $ok = $false }
-                        elseif ((Get-FileSha256Hex -Path $fp) -ne $sha.ToLowerInvariant()) { $ok = $false }
+            $m = [IO.File]::ReadAllText($snapMarker, [Text.Encoding]::UTF8) | ConvertFrom-Json -ErrorAction Stop
+            if (([string]$m.product -eq 'w11cat') -and $m.installDir) {
+                $a = [System.IO.Path]::GetFullPath([string]$m.installDir).TrimEnd('\')
+                $b = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+                if ($a -ieq $b) {
+                    $ok = $true
+                    $binaryVerified = 0
+                    foreach ($e in $entries) {
+                        if ($e.Name -eq 'install.json') { continue }
+                        $sha = ''
+                        try { $sha = [string]$m.artifacts.($e.Name).sha256 } catch { $sha = '' }
+                        if (-not ($sha -match '^[0-9a-fA-F]{64}$')) { $ok = $false; break }
+                        if ((Get-FileSha256Hex -Path $e.FullName) -ne $sha.ToLowerInvariant()) { $ok = $false; break }
+                        if ($e.Name -eq 'w11cat.dll' -or $e.Name -eq 'w11cat-watch.exe') { $binaryVerified++ }
                     }
+                    if ($ok -and $binaryVerified -gt 0) { return $true }
                 }
-                if ($ok -and $any) { return $true }
             }
         } catch {}
     }
-    # Evidence B: every file is a binary whose hash matches the current install's trusted hashes
+    # Evidence B: every file is a known w11cat artifact whose hash matches the current
+    # install's trusted hashes (new-format marker / SHA256SUMS.txt / release.json).
     $trusted = Get-W11CatTrustedArtifactHashes -InstallDir $InstallDir
     foreach ($e in $entries) {
-        if ($e.Name -ne 'w11cat.dll' -and $e.Name -ne 'w11cat-watch.exe') { return $false }
         if (-not $trusted.ContainsKey($e.Name)) { return $false }
         $h = Get-FileSha256Hex -Path $e.FullName
         if (-not $trusted[$e.Name].ContainsKey($h)) { return $false }
@@ -1127,20 +1284,54 @@ function ConvertTo-W11CatUtc {
     catch { return $null }
 }
 
+# Runs a Win32_Process CIM query and distinguishes three outcomes:
+#   Ok=$true  + empty Processes  => query succeeded, no matching process
+#   Ok=$true  + Processes        => query succeeded with results
+#   Ok=$false + Error            => query itself failed (callers must NOT treat as "no process")
+# The query scriptblock is injectable for deterministic tests; production default is
+# Get-CimInstance with -ErrorAction Stop.
+function Invoke-W11CatProcessQuery {
+    param([Parameter(Mandatory)][string]$Filter, [scriptblock]$ProcessQuery = $null)
+    if (-not $ProcessQuery) {
+        $ProcessQuery = { param($f) @(Get-CimInstance Win32_Process -Filter $f -ErrorAction Stop) }
+    }
+    try {
+        $raw = @(& $ProcessQuery $Filter)
+        $list = New-Object System.Collections.ArrayList
+        foreach ($item in $raw) { if ($null -ne $item) { [void]$list.Add($item) } }
+        return [pscustomobject]@{ Ok = $true; Processes = @($list); Error = '' }
+    } catch {
+        return [pscustomobject]@{ Ok = $false; Processes = @(); Error = $_.Exception.Message }
+    }
+}
+
 # Determines which `w11cat-watch.exe` processes belong to THIS installation:
 #  - path evidence:   readable ExecutablePath equals <InstallDir>\w11cat-watch.exe
 #  - status evidence: watch.state in InstallDir names the pid, its exe/dll paths match
 #                     this install, and the process creation time matches started_utc.
 # Anything else is reported as Unknown and must NOT be stopped.
+# EnumerationOk=$false means the process query itself failed; callers must treat that as
+# "cannot confirm no watcher is running" (blocking), never as an empty process list.
 function Get-W11CatWatcherInfo {
-    param([Parameter(Mandatory)][string]$InstallDir)
+    param([Parameter(Mandatory)][string]$InstallDir, [scriptblock]$ProcessQuery = $null)
     $watcher = Join-Path $InstallDir 'w11cat-watch.exe'
     $dll = Join-Path $InstallDir 'w11cat.dll'
     $state = Read-W11CatKeyValueFile -Path (Join-Path $InstallDir 'watch.state')
     if ($state -and $state['version'] -ne '1') { $state = $null }
     $confirmed = New-Object System.Collections.ArrayList
     $unknown = New-Object System.Collections.ArrayList
-    foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='w11cat-watch.exe'" -ErrorAction SilentlyContinue)) {
+    $q = Invoke-W11CatProcessQuery -Filter "Name='w11cat-watch.exe'" -ProcessQuery $ProcessQuery
+    if (-not $q.Ok) {
+        return [pscustomobject]@{
+            EnumerationOk = $false
+            Status = 'query-failed'
+            Error = $q.Error
+            Confirmed = @()
+            Unknown = @()
+            State = $state
+        }
+    }
+    foreach ($p in @($q.Processes)) {
         $procId = [int]$p.ProcessId
         $exe = [string]$p.ExecutablePath
         $evidence = ''
@@ -1168,7 +1359,7 @@ function Get-W11CatWatcherInfo {
         if ($evidence) { [void]$confirmed.Add([pscustomobject]@{ Pid = $procId; Exe = $exe; Evidence = $evidence; CreationUtc = $(if ($p.CreationDate) { $p.CreationDate.ToUniversalTime() } else { $null }) }) }
         else { [void]$unknown.Add([pscustomobject]@{ Pid = $procId; Exe = $exe; Reason = 'ownership could not be confirmed for this install' }) }
     }
-    return [pscustomobject]@{ Confirmed = @($confirmed); Unknown = @($unknown); State = $state }
+    return [pscustomobject]@{ EnumerationOk = $true; Status = 'ok'; Error = ''; Confirmed = @($confirmed); Unknown = @($unknown); State = $state }
 }
 
 # Uninstall-time transaction guard: runs BEFORE any installed file is deleted.
@@ -1191,29 +1382,22 @@ function Invoke-W11CatUninstallTxnGuard {
             if ($null -eq $st) { [void]$errors.Add(($d.Name + ': transaction state missing or unreadable, backup kept')); continue }
             $phase = [string]$st.phase
             if ($phase -eq 'Committed') {
-                $problems = New-Object System.Collections.ArrayList
-                $records = @($st.files)
-                if ($records.Count -eq 0) {
-                    [void]$errors.Add(($d.Name + ': committed transaction has no file records, backup kept'))
+                $asm = Test-W11CatCommittedTransaction -InstallDir $InstallDir -TxDir $d.FullName -State $st
+                if ($asm.Verdict -eq 'superseded') {
+                    [void]$warnings.Add(($d.Name + ': older committed transaction superseded by a newer verified install (' + (@($asm.Problems) -join '; ') + '); backup kept, not deleted'))
                     continue
                 }
-                foreach ($f in $records) {
-                    $name = [string]$f.name
-                    if (-not $name -or $name -match '[\\/:]' -or $name -eq '.' -or $name -eq '..') { [void]$problems.Add(('invalid manifest name: ' + $name)); continue }
-                    $target = Join-Path $InstallDir $name
-                    if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { [void]$problems.Add(($name + ': deployed file missing')); continue }
-                    if ((Get-FileSha256Hex -Path $target) -ne ([string]$f.newSha).ToLowerInvariant()) { [void]$problems.Add(($name + ': deployed hash mismatch')) }
+                if ($asm.Verdict -eq 'orphaned') {
+                    [void]$warnings.Add(($d.Name + ': orphaned committed transaction backup kept (no installed marker/binaries present: ' + (@($asm.Problems) -join '; ') + ')'))
+                    continue
                 }
-                if ($problems.Count -gt 0) {
-                    if (Test-W11CatCurrentInstallSelfConsistent -InstallDir $InstallDir) {
-                        [void]$warnings.Add(($d.Name + ': older committed transaction superseded by a newer verified install (' + ($problems -join '; ') + '); backup kept, not deleted'))
-                        continue
+                if ($asm.Verdict -ne 'verified') {
+                    $detail = @($asm.Problems) -join '; '
+                    if ($asm.Verdict -eq 'unknown') {
+                        [void]$errors.Add(($d.Name + ': committed transaction deployment state cannot be confirmed and installed state is unknown (install marker absent/corrupt/invalid; ' + $detail + '), backup kept'))
+                    } else {
+                        [void]$errors.Add(($d.Name + ': committed transaction is invalid or unconfirmable (' + $detail + '), backup kept'))
                     }
-                    if (Test-W11CatNoInstalledState -InstallDir $InstallDir) {
-                        [void]$warnings.Add(($d.Name + ': orphaned committed transaction backup kept (no installed marker/binaries present: ' + ($problems -join '; ') + ')'))
-                        continue
-                    }
-                    [void]$errors.Add(($d.Name + ': committed transaction does not match deployed files (' + ($problems -join '; ') + '), backup kept'))
                     continue
                 }
                 try { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop; [void]$actions.Add(($d.Name + ': committed transaction verified against deployed files, backup cleaned')) }
@@ -1231,6 +1415,11 @@ function Invoke-W11CatUninstallTxnGuard {
                 continue
             }
             if ($phase -eq 'BackingUp' -or $phase -eq 'Deploying' -or $phase -eq 'Verifying' -or $phase -eq 'RolledBack' -or $phase -eq 'Failed') {
+                $mp = Get-W11CatTxManifestProblems -State $st -TxDir $d.FullName
+                if (-not $mp.Ok) {
+                    [void]$errors.Add(($d.Name + ': transaction manifest invalid for ' + $phase + ' phase (' + (@($mp.Problems) -join '; ') + '), backup kept'))
+                    continue
+                }
                 $rb = Invoke-W11CatTxRollback -InstallDir $InstallDir -TxDir $d.FullName -State $st
                 if ($rb.Ok) {
                     try {
@@ -1251,76 +1440,125 @@ function Invoke-W11CatUninstallTxnGuard {
     return [pscustomobject]@{ Ok = ($errors.Count -eq 0); Actions = @($actions); Errors = @($errors); Warnings = @($warnings) }
 }
 
-# Re-checks a previously identified process instance right before stopping it, so a
-# reused PID is never mistaken for our watcher. Returns 'same' | 'gone' | 'reused'.
-function Test-W11CatProcessInstance {
-    param([Parameter(Mandatory)][int]$ProcessId, $CreationUtc = $null, [string]$ExpectedExe = '')
-    $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $ProcessId) -ErrorAction SilentlyContinue
-    if (-not $p) { return 'gone' }
-    if ([string]$p.Name -ine 'w11cat-watch.exe') { return 'reused' }
+# Compares a queried process object with a previously identified instance.
+# Returns 'same' | 'gone' | 'reused'. A PID reused by another process is 'reused'
+# (never stopped as if it were ours).
+function Get-W11CatProcessInstanceVerdict {
+    param($Process, [int]$ProcessId, $CreationUtc = $null, [string]$ExpectedExe = '')
+    if ($null -eq $Process) { return 'gone' }
+    if ([string]$Process.Name -ine 'w11cat-watch.exe') { return 'reused' }
     if ($CreationUtc) {
-        if (-not $p.CreationDate) { return 'reused' }
-        $cur = $p.CreationDate.ToUniversalTime()
+        if (-not $Process.CreationDate) { return 'reused' }
+        $cur = $Process.CreationDate.ToUniversalTime()
         if ([Math]::Abs(($cur - ([DateTime]$CreationUtc)).TotalSeconds) -gt 1) { return 'reused' }
     }
-    $exe = [string]$p.ExecutablePath
+    $exe = [string]$Process.ExecutablePath
     if ($exe -and $ExpectedExe -and ((Resolve-SafeLocalPath -Path $exe) -ine $ExpectedExe)) { return 'reused' }
     return 'same'
 }
 
+# Re-checks a previously identified process instance right before stopping it, so a
+# reused PID is never mistaken for our watcher. Returns 'same' | 'gone' | 'reused' | 'unknown'.
+# 'unknown' means the process query failed: callers must NOT treat it as 'gone'.
+function Test-W11CatProcessInstance {
+    param([Parameter(Mandatory)][int]$ProcessId, $CreationUtc = $null, [string]$ExpectedExe = '', [scriptblock]$ProcessQuery = $null)
+    $q = Invoke-W11CatProcessQuery -Filter ('ProcessId=' + $ProcessId) -ProcessQuery $ProcessQuery
+    if (-not $q.Ok) { return 'unknown' }
+    $p = @($q.Processes | Where-Object { $_.ProcessId -eq $ProcessId }) | Select-Object -First 1
+    return (Get-W11CatProcessInstanceVerdict -Process $p -ProcessId $ProcessId -CreationUtc $CreationUtc -ExpectedExe $ExpectedExe)
+}
+
 # Stops only processes confirmed to belong to this install. Before stopping, each
 # process instance is re-verified (creation time + executable path) so a reused PID is
-# never touched; after stopping, exit is confirmed by polling and a process still alive
-# at the timeout is reported in Failed (caller must then abort deployment).
+# never touched; after stopping, exit is confirmed by polling a successful process query
+# (query failures are never treated as proof of exit) and anything still alive or
+# unconfirmable at the timeout is reported in Failed (caller must then abort deployment).
 function Stop-W11CatWatchers {
     param(
         [Parameter(Mandatory)][string]$InstallDir,
         [int]$TimeoutMs = 3000,
-        [scriptblock]$StopAction = $null
+        [scriptblock]$StopAction = $null,
+        [scriptblock]$ProcessQuery = $null
     )
-    $info = Get-W11CatWatcherInfo -InstallDir $InstallDir
+    $info = Get-W11CatWatcherInfo -InstallDir $InstallDir -ProcessQuery $ProcessQuery
     $stopped = New-Object System.Collections.ArrayList
     $failed = New-Object System.Collections.ArrayList
     $skipped = New-Object System.Collections.ArrayList
+    $pending = New-Object System.Collections.ArrayList
+    if (-not $info.EnumerationOk) {
+        $msg = 'process enumeration failed: ' + $info.Error
+        [void]$failed.Add($msg)
+        return [pscustomobject]@{ Stopped = @(); Failed = @($failed); Unknown = @(); EnumerationOk = $false; Error = $info.Error }
+    }
     if (-not $StopAction) { $StopAction = { param($id) Stop-Process -Id $id -Force -ErrorAction Stop } }
-    foreach ($c in $info.Confirmed) {
-        $chk = Test-W11CatProcessInstance -ProcessId $c.Pid -CreationUtc $c.CreationUtc -ExpectedExe ([string]$c.Exe)
+    foreach ($c in @($info.Confirmed)) {
+        $chk = Test-W11CatProcessInstance -ProcessId $c.Pid -CreationUtc $c.CreationUtc -ExpectedExe ([string]$c.Exe) -ProcessQuery $ProcessQuery
         if ($chk -eq 'gone') { [void]$stopped.Add([pscustomobject]@{ Pid = $c.Pid; Evidence = $c.Evidence; State = 'already-exited' }); continue }
         if ($chk -eq 'reused') { [void]$skipped.Add([pscustomobject]@{ Pid = $c.Pid; Exe = $c.Exe; Reason = 'pid now belongs to a different process instance (reused); not stopped' }); continue }
+        if ($chk -eq 'unknown') { [void]$failed.Add(($c.Pid.ToString() + ': cannot re-verify process identity (process query failed); not stopped')); continue }
         try {
             & $StopAction $c.Pid
-            [void]$stopped.Add([pscustomobject]@{ Pid = $c.Pid; Evidence = $c.Evidence; State = 'stop-requested' })
+            [void]$pending.Add([pscustomobject]@{ Pid = $c.Pid; Evidence = $c.Evidence; Exe = [string]$c.Exe; CreationUtc = $c.CreationUtc })
         } catch { [void]$failed.Add(($c.Pid.ToString() + ': stop request failed: ' + $_.Exception.Message)) }
     }
     $deadline = (Get-Date).AddMilliseconds($TimeoutMs)
-    foreach ($s in @($stopped)) {
-        if ($s.State -ne 'stop-requested') { continue }
-        $alive = $true
+    foreach ($s in @($pending)) {
+        $exited = $false
+        $queryErr = ''
         while ($true) {
-            $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $s.Pid) -ErrorAction SilentlyContinue
-            if (-not $p) { $alive = $false; break }
+            $q = Invoke-W11CatProcessQuery -Filter ('ProcessId=' + $s.Pid) -ProcessQuery $ProcessQuery
+            if (-not $q.Ok) { $queryErr = $q.Error; break }
+            $cur = @($q.Processes | Where-Object { $_.ProcessId -eq $s.Pid }) | Select-Object -First 1
+            $verdict = Get-W11CatProcessInstanceVerdict -Process $cur -ProcessId $s.Pid -CreationUtc $s.CreationUtc -ExpectedExe $s.Exe
+            if ($verdict -eq 'gone' -or $verdict -eq 'reused') { $exited = $true; break }
             if ((Get-Date) -ge $deadline) { break }
             Start-Sleep -Milliseconds 100
         }
-        if ($alive) { [void]$failed.Add(($s.Pid.ToString() + ': still alive after ' + $TimeoutMs + 'ms wait')) }
-        else { $s.State = 'stopped' }
+        if ($queryErr) {
+            [void]$failed.Add(($s.Pid.ToString() + ': cannot confirm exit because process query failed: ' + $queryErr))
+        } elseif ($exited) {
+            [void]$stopped.Add([pscustomobject]@{ Pid = $s.Pid; Evidence = $s.Evidence; State = 'stopped' })
+        } else {
+            [void]$failed.Add(($s.Pid.ToString() + ': still alive after ' + $TimeoutMs + 'ms wait'))
+        }
     }
     $unknown = @($info.Unknown) + @($skipped)
-    return [pscustomobject]@{ Stopped = @($stopped); Failed = @($failed); Unknown = @($unknown) }
+    return [pscustomobject]@{ Stopped = @($stopped); Failed = @($failed); Unknown = @($unknown); EnumerationOk = $true; Error = '' }
+}
+
+# Pre-deployment gate used by install.ps1: Ok=$false means the watcher stop could not
+# be confirmed (stop failed, process still alive, or process query failed) and the
+# caller MUST abort before touching any installed file.
+function Invoke-W11CatPreDeployWatcherStop {
+    param(
+        [Parameter(Mandatory)][string]$InstallDir,
+        [int]$TimeoutMs = 3000,
+        [scriptblock]$StopAction = $null,
+        [scriptblock]$ProcessQuery = $null
+    )
+    $stop = Stop-W11CatWatchers -InstallDir $InstallDir -TimeoutMs $TimeoutMs -StopAction $StopAction -ProcessQuery $ProcessQuery
+    $blocking = @($stop.Failed)
+    return [pscustomobject]@{ Ok = ($blocking.Count -eq 0); Blocking = @($blocking); Stop = $stop }
 }
 
 # After Start-Process, waits until the NEW watcher proves it is the one running for this
 # install: same pid alive, executable path matches (when readable), and watch.state in
 # this install names that pid + our dll path + matching start time.
 function Wait-W11CatWatcherReady {
-    param([Parameter(Mandatory)][string]$InstallDir, [Parameter(Mandatory)][int]$ProcessId, [int]$TimeoutSeconds = 10)
+    param([Parameter(Mandatory)][string]$InstallDir, [Parameter(Mandatory)][int]$ProcessId, [int]$TimeoutSeconds = 10, [scriptblock]$ProcessQuery = $null)
     $watcher = Join-Path $InstallDir 'w11cat-watch.exe'
     $dll = Join-Path $InstallDir 'w11cat.dll'
     $statePath = Join-Path $InstallDir 'watch.state'
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     $lastReason = 'watcher did not report ready'
     do {
-        $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $ProcessId) -ErrorAction SilentlyContinue
+        $q = Invoke-W11CatProcessQuery -Filter ('ProcessId=' + $ProcessId) -ProcessQuery $ProcessQuery
+        if (-not $q.Ok) {
+            $lastReason = ('process query failed: ' + $q.Error)
+            Start-Sleep -Milliseconds 200
+            continue
+        }
+        $p = @($q.Processes | Where-Object { $_.ProcessId -eq $ProcessId }) | Select-Object -First 1
         if (-not $p) { return [pscustomobject]@{ Ok = $false; Reason = 'watcher process exited during startup'; State = $null } }
         $exe = [string]$p.ExecutablePath
         if ($exe -and ((Resolve-SafeLocalPath -Path $exe) -ine $watcher)) {

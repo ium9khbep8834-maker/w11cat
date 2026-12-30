@@ -212,3 +212,67 @@
 ### 7.5 范围确认
 
 本轮仅修改 `tools/security-common.ps1`、`tools/install.ps1`、`tests/test_install.ps1` 与本审查文档；未修改 `w11cat.cpp`、AppRegistry、CategoryModel、下载体系、Release 策略、DLL/watcher 二进制或注入 ABI。
+
+## 8. 阶段 1 最终收尾（2026-12-30 15:25）
+
+基线 `cebb166`。本轮仅补齐卸载器 watcher 停止闸门与事务备份目录枚举失败保护。
+
+### 8.1 卸载器接入 watcher 停止闸门
+
+修改文件：`tools/uninstall.ps1`。
+
+- 删除原有直接 `Get-CimInstance ... -ErrorAction SilentlyContinue` 过滤并用 `Stop-Process ... -ErrorAction SilentlyContinue` 结束旧版 PowerShell watcher 的代码。
+- 卸载流程第一步（任何破坏性清理之前）执行两类闸门：
+  - `Invoke-W11CatPreDeployWatcherStop` 确认 C++ watcher 停止；
+  - `Invoke-W11CatPreDeployLegacyWatcherStop` 确认旧版 PowerShell watcher 停止。
+- 任一类出现进程枚举失败、身份复核失败、停止请求失败、退出确认失败或超时仍存活时：写入卸载日志 `watcher stop gate FAILED: ...`，提示未删除程序文件/事务备份/用户配置，`exit 1` 返回非零退出码并中止，不进入后续任务/快捷方式/宿主/配置/文件清理。
+- 只结束经身份确认属于本安装的进程；PID 复用（名称/创建时间不匹配）返回 `reused` 不结束；无关 PowerShell 进程不会被确认或结束。
+- 两类的 `Stopped` 仅在停止请求成功且轮询查询确认退出/PID 复用时计入；`Unknown`（无法确认归属）仍只警告保留。
+- 新增可选测试隔离参数（默认值 `$null`/关闭即生产行为）：`-WatcherProcessQuery`、`-LegacyProcessQuery`、`-WatcherStopAction`、`-LegacyStopAction`、`-BackupEnumerator`、`-SkipSystemIntegration`；卸载事务守卫透传 `-BackupEnumerator`。
+- 正常流程后续步骤保持原顺序：移除自启、停止已注入宿主、清理配置与日志（受 `-KeepData`/交互选择控制）、事务守卫 + 身份校验后删除本程序文件；计划任务失败提示中的任务名修正为 `w11cat`。
+
+### 8.2 事务备份目录枚举失败关闭自动清理
+
+修改文件：`tools/security-common.ps1`。
+
+- 新增 `Get-W11CatBackupDirEntries -Path -BackupEnumerator`：默认使用严格枚举 `Get-ChildItem -LiteralPath ... -Force -Recurse -ErrorAction Stop`；任何枚举异常捕获为 `Ok=$false, Error=...`，不再用 `-ErrorAction SilentlyContinue` 把枚举失败当空目录；`BackupEnumerator` 可注入用于测试。
+- `Get-W11CatTxManifestProblems` 增加 `-BackupEnumerator`：枚举失败记录 `backup directory enumeration failed: ...`，`Ok=$false`，绝不按空目录处理。
+- `Invoke-W11CatTxRollback`、`Test-W11CatCommittedTransaction`、`Invoke-W11CatTransactionRecovery`、`Invoke-W11CatUninstallTxnGuard` 全部透传 `-BackupEnumerator`。
+- Recovery 与 Uninstall Guard 的 `Preparing/Staging` 自动丢弃分支改用 `Get-W11CatBackupDirEntries`：枚举失败时记录错误并保留事务目录，不再删除。
+- 枚举失败导致：回滚不执行、Committed 不清理、Recovery 失败并保留事务目录、Uninstall Guard 失败并跳过程序文件删除；安装器/卸载器均中止。
+
+### 8.3 新增测试（`tests/test_install.ps1` §18、§19）
+
+- 备份枚举失败（§18）：注入 `BackupEnumerator` 抛 `access denied enumerating backup directory`，分别对 Recovery 与 Guard 验证：
+  - 回滚阶段 `Deploying`（有目标文件与备份）：`Ok=$false`，目标文件哈希不变，备份字节不变，事务目录保留，错误含 `enumeration failed`；
+  - `Staging` 自动丢弃分支：`Ok=$false`，事务目录未删除，错误含 `enumeration failed`；
+  - `Committed` 清理分支：`Ok=$false`，事务目录与备份保留，已部署目标哈希不变，错误含 `enumeration failed`。
+- 多文件事务预检（§18）：清单两条记录（`w11cat.dll` 备份合法、`w11cat-watch.exe` 备份哈希错误），Recovery 与 Guard 均因第二条预检失败返回失败；断言第一条 `w11cat.dll` 目标哈希也未变化、两个备份字节不变、事务目录保留。
+- 卸载路径端到端（§19，子进程运行真实 `tools/uninstall.ps1`，通过可选注入参数模拟，`-SkipSystemIntegration` 隔离本机计划任务/宿主/配置副作用，使用独立 `LOCALAPPDATA`）：
+  - `watcher-cim-fail`（C++ watcher 枚举查询抛错）：退出码非 0，程序文件与用户配置保持原样，日志含 `watcher stop gate FAILED`。
+  - `watcher-stop-fail`（确认的 C++ watcher 停止请求抛错）：退出码非 0，程序文件与配置保持原样，日志含 `stop watcher failed`。
+  - `legacy-cim-fail`（旧版 watcher 枚举查询抛错）：退出码非 0，程序文件与配置保持原样，日志含 `watcher stop gate FAILED`。
+  - `legacy-stop-fail`（确认的旧版 watcher 停止请求抛错）：退出码非 0，程序文件与配置保持原样，日志含 `stop legacy watcher failed`。
+  - `success`（两类查询成功且无匹配进程）：退出码 0，`w11cat.dll` 与 `install.json` 被删除，`-KeepData` 下用户配置保留，日志含 `uninstall done`。
+  - `unrelated`（启动真实无关 PowerShell 进程并让旧版查询返回其 PID 与无关命令行）：退出码 0，无关 PowerShell 进程仍存活，自有文件正常删除。
+
+### 8.4 本轮完整验证结果
+
+- 构建：`tools/build_zig.ps1` → `ZIG_BUILD_OK`（DLL 792576 字节，SHA-256 `56d30945…607e92`）、`WATCH_BUILD_OK`（439808 字节）；二进制与注入 ABI 未变。
+- `tests/run_tests.ps1`：`UNIT_TESTS pass=250 fail=0`、`SECURITY_TESTS pass=43 fail=0`、`WATCHER_TESTS pass=4 fail=0`、`BOOTSTRAP_TESTS pass=6 fail=0`、`INSTALL_TESTS pass=407 fail=0`（上一轮 341 项，本轮新增 66 项）、`LIFECYCLE_TEST PASS cycles=3 immediate=1`、`ALL_TESTS_PASSED`（exit 0）。
+- `tools/verify_release.ps1`：`VERIFY_OK`（exit 0）。
+- 实机（非管理员）：
+  1. 运行 `tools/install.ps1` 升级部署新版卸载脚本与公共库，exit 0，新 watcher `pid=10664` 注入宿主。
+  2. 运行新版已安装 `uninstall.ps1 -Unattended -KeepData`，exit 0：第 1 步闸门结束本安装 watcher `pid=10664 (path)`，保留无法确认归属的旧 watcher `pid=18160`；随后输出计划任务因非管理员无法删除的提示、结束已注入宿主、第 5 步事务守卫判定遗留 Committed 事务 `superseded` 备份保留并删除自有程序文件，保留 `.txn` 与配置目录。
+  3. 重新运行 `tools/install.ps1`，exit 0：遗留事务判定 `orphaned` 保留，新 watcher `pid=7964` 启动注入，宿主 `pid=10108` 加载 `w11cat.dll`。
+
+### 8.5 当前环境无法实测的分支
+
+- 真实访问拒绝/异常的备份目录枚举：通过可注入 `BackupEnumerator` 抛出异常在离线测试模拟，未在磁盘上制造真实 ACL 拒绝枚举。
+- 真实卸载器在 C++ watcher 停止失败/旧版 watcher 停止失败/CIM 查询失败时的实机阻断：通过子进程注入 `ProcessQuery`/`StopAction` 验证完整卸载脚本退出码、日志与“不删除文件/配置”；未在实机让真实进程拒绝停止或停止 WMI 服务。
+- 子进程成功卸载测试使用 `-SkipSystemIntegration` 跳过本机计划任务/启动快捷方式/宿主注入/配置清理副作用；实机卸载验证了非管理员计划任务删除失败提示、宿主停止与程序文件删除，配置在 `-KeepData` 下保留。
+- 真实物理损坏磁盘/断电导致备份枚举或哈希异常未实测（以构造损坏文件/注入异常模拟）。
+
+### 8.6 范围确认
+
+本轮仅修改 `tools/security-common.ps1`、`tools/uninstall.ps1`、`tests/test_install.ps1` 与本审查文档；未修改 DLL、watcher 二进制、`w11cat.cpp`、AppRegistry、CategoryModel、下载体系或 Release 策略。

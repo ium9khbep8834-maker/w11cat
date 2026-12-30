@@ -791,12 +791,32 @@ function New-W11CatTransaction {
     return [pscustomobject]@{ Dir = $tx; State = $state }
 }
 
+# Enumerates a transaction backup directory. Ok=$false means enumeration itself failed;
+# callers MUST NOT treat that as an empty directory (no rollback/cleanup/deletion).
+# BackupEnumerator is injectable for deterministic tests (default: strict Get-ChildItem).
+function Get-W11CatBackupDirEntries {
+    param([Parameter(Mandatory=$true)][string]$Path, [scriptblock]$BackupEnumerator = $null)
+    $enum = $BackupEnumerator
+    if (-not $enum) {
+        $enum = { param($p) @(Get-ChildItem -LiteralPath $p -Force -Recurse -ErrorAction Stop) }
+    }
+    try {
+        $raw = @(& $enum $Path)
+        $list = New-Object System.Collections.ArrayList
+        foreach ($item in $raw) { if ($null -ne $item) { [void]$list.Add($item) } }
+        return [pscustomobject]@{ Ok = $true; Entries = @($list); Error = '' }
+    } catch {
+        return [pscustomobject]@{ Ok = $false; Entries = @(); Error = $_.Exception.Message }
+    }
+}
+
 # Validates the transaction manifest (state.files) and its consistency with the
 # backup directory (old\). Returns Ok=$false with explicit reasons when the manifest
-# is missing, malformed, duplicated, has invalid names/hashes, or when old\ holds
-# unregistered entries. Callers must keep the whole transaction directory on failure.
+# is missing, malformed, duplicated, has invalid names/hashes, when old\ holds
+# unregistered entries, or when old\ cannot be enumerated completely. Callers must
+# keep the whole transaction directory on failure.
 function Get-W11CatTxManifestProblems {
-    param([Parameter(Mandatory=$true)]$State, [Parameter(Mandatory)][string]$TxDir)
+    param([Parameter(Mandatory=$true)]$State, [Parameter(Mandatory)][string]$TxDir, [scriptblock]$BackupEnumerator = $null)
     $problems = New-Object System.Collections.ArrayList
     $names = @($State.PSObject.Properties.Name)
     $hasFiles = ($names -contains 'files')
@@ -848,11 +868,15 @@ function Get-W11CatTxManifestProblems {
         if (-not (Test-Path -LiteralPath $oldDir -PathType Container)) {
             [void]$problems.Add('backup path old is not a directory')
         } else {
-            $entries = @(Get-ChildItem -LiteralPath $oldDir -Force -Recurse -ErrorAction SilentlyContinue)
-            foreach ($e in $entries) {
-                if ($e.PSIsContainer) { [void]$problems.Add('unregistered backup subdirectory: ' + $e.Name); continue }
-                if ($e.Attributes -band [IO.FileAttributes]::ReparsePoint) { [void]$problems.Add('reparse entry in backup: ' + $e.Name); continue }
-                if (-not $existedNames.ContainsKey($e.Name.ToLowerInvariant())) { [void]$problems.Add('unregistered backup file: ' + $e.Name) }
+            $enum = Get-W11CatBackupDirEntries -Path $oldDir -BackupEnumerator $BackupEnumerator
+            if (-not $enum.Ok) {
+                [void]$problems.Add('backup directory enumeration failed: ' + $enum.Error)
+            } else {
+                foreach ($e in @($enum.Entries)) {
+                    if ($e.PSIsContainer) { [void]$problems.Add('unregistered backup subdirectory: ' + $e.Name); continue }
+                    if ($e.Attributes -band [IO.FileAttributes]::ReparsePoint) { [void]$problems.Add('reparse entry in backup: ' + $e.Name); continue }
+                    if (-not $existedNames.ContainsKey($e.Name.ToLowerInvariant())) { [void]$problems.Add('unregistered backup file: ' + $e.Name) }
+                }
             }
         }
     } else {
@@ -869,8 +893,8 @@ function Get-W11CatTxManifestProblems {
 #  - backup missing => only acceptable when the current target already equals preSha
 #                      (nothing to restore); otherwise rollback fails
 function Invoke-W11CatTxRollback {
-    param([Parameter(Mandatory)][string]$InstallDir, [Parameter(Mandatory)][string]$TxDir, [Parameter(Mandatory)]$State)
-    $mp = Get-W11CatTxManifestProblems -State $State -TxDir $TxDir
+    param([Parameter(Mandatory)][string]$InstallDir, [Parameter(Mandatory)][string]$TxDir, [Parameter(Mandatory)]$State, [scriptblock]$BackupEnumerator = $null)
+    $mp = Get-W11CatTxManifestProblems -State $State -TxDir $TxDir -BackupEnumerator $BackupEnumerator
     if (-not $mp.Ok) {
         $mf = @($mp.Problems | ForEach-Object { 'manifest invalid: ' + $_ })
         return [pscustomobject]@{ Ok = $false; Restored = @(); Removed = @(); Unchanged = @(); Failed = @($mf) }
@@ -978,8 +1002,8 @@ function Test-W11CatNoInstalledState {
 #   invalid     manifest missing/empty/malformed or old\ has unregistered entries -> keep backup, error
 #   unknown     deployed mismatch in an unknown/broken install state (incl. corrupt marker) -> keep backup, error
 function Test-W11CatCommittedTransaction {
-    param([Parameter(Mandatory)][string]$InstallDir, [Parameter(Mandatory)][string]$TxDir, [Parameter(Mandatory)]$State)
-    $mp = Get-W11CatTxManifestProblems -State $State -TxDir $TxDir
+    param([Parameter(Mandatory)][string]$InstallDir, [Parameter(Mandatory)][string]$TxDir, [Parameter(Mandatory)]$State, [scriptblock]$BackupEnumerator = $null)
+    $mp = Get-W11CatTxManifestProblems -State $State -TxDir $TxDir -BackupEnumerator $BackupEnumerator
     if (-not $mp.HasFilesProperty) {
         return [pscustomobject]@{ Verdict = 'invalid'; Problems = @('committed transaction has no file records (missing files property)'); ManifestProblems = @($mp.Problems); DeployedProblems = @() }
     }
@@ -1014,7 +1038,7 @@ function Test-W11CatCommittedTransaction {
 #  - BackingUp/Deploying/Verifying/RolledBack/Failed: roll back to previous files.
 #  - Unreadable state or failed rollback: keep everything and report failure (caller must stop).
 function Invoke-W11CatTransactionRecovery {
-    param([Parameter(Mandatory)][string]$InstallDir)
+    param([Parameter(Mandatory)][string]$InstallDir, [scriptblock]$BackupEnumerator = $null)
     $actions = New-Object System.Collections.ArrayList
     $pending = New-Object System.Collections.ArrayList
     $errors = New-Object System.Collections.ArrayList
@@ -1034,7 +1058,7 @@ function Invoke-W11CatTransactionRecovery {
                 # trusting the committed state: invalid/empty manifests, unregistered backup
                 # files, missing deployed files or hash mismatches keep the backup and are
                 # reported as errors (never treated as a normal commit).
-                $asm = Test-W11CatCommittedTransaction -InstallDir $InstallDir -TxDir $d.FullName -State $st
+                $asm = Test-W11CatCommittedTransaction -InstallDir $InstallDir -TxDir $d.FullName -State $st -BackupEnumerator $BackupEnumerator
                 if ($asm.Verdict -eq 'superseded') {
                     [void]$actions.Add(($d.Name + ': committed transaction superseded by a newer verified install (' + (@($asm.Problems) -join '; ') + '); backup kept, not deleted'))
                     continue
@@ -1060,8 +1084,11 @@ function Invoke-W11CatTransactionRecovery {
                 continue
             }
             if ($phase -eq 'Preparing' -or $phase -eq 'Staging') {
-                $oldItems = @(Get-ChildItem -LiteralPath (Join-Path $d.FullName 'old') -Force -ErrorAction SilentlyContinue)
-                if ($oldItems.Count -eq 0) {
+                $oldEnum = Get-W11CatBackupDirEntries -Path (Join-Path $d.FullName 'old') -BackupEnumerator $BackupEnumerator
+                if (-not $oldEnum.Ok) {
+                    [void]$errors.Add(($d.Name + ': ' + $phase + ' transaction backup directory enumeration failed (' + $oldEnum.Error + '), transaction kept'))
+                    [void]$pending.Add($d.FullName)
+                } elseif ($oldEnum.Entries.Count -eq 0) {
                     try { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop; [void]$actions.Add(($d.Name + ': interrupted ' + $phase + ' transaction discarded (no installed file was touched)')) }
                     catch { [void]$errors.Add(($d.Name + ': cannot discard ' + $phase + ' transaction: ' + $_.Exception.Message)); [void]$pending.Add($d.FullName) }
                 } else {
@@ -1071,13 +1098,13 @@ function Invoke-W11CatTransactionRecovery {
                 continue
             }
             if ($phase -eq 'BackingUp' -or $phase -eq 'Deploying' -or $phase -eq 'Verifying' -or $phase -eq 'RolledBack' -or $phase -eq 'Failed') {
-                $mp = Get-W11CatTxManifestProblems -State $st -TxDir $d.FullName
+                $mp = Get-W11CatTxManifestProblems -State $st -TxDir $d.FullName -BackupEnumerator $BackupEnumerator
                 if (-not $mp.Ok) {
                     [void]$errors.Add(($d.Name + ': transaction manifest invalid for ' + $phase + ' phase (' + (@($mp.Problems) -join '; ') + '), backup kept'))
                     [void]$pending.Add($d.FullName)
                     continue
                 }
-                $rb = Invoke-W11CatTxRollback -InstallDir $InstallDir -TxDir $d.FullName -State $st
+                $rb = Invoke-W11CatTxRollback -InstallDir $InstallDir -TxDir $d.FullName -State $st -BackupEnumerator $BackupEnumerator
                 if ($rb.Ok) {
                     try {
                         Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop
@@ -1403,7 +1430,7 @@ function Get-W11CatWatcherInfo {
 # Ok=$false means at least one transaction could not be verified or handled; the caller
 # must then skip file deletion and keep the installation directory as-is.
 function Invoke-W11CatUninstallTxnGuard {
-    param([Parameter(Mandatory)][string]$InstallDir)
+    param([Parameter(Mandatory)][string]$InstallDir, [scriptblock]$BackupEnumerator = $null)
     $actions = New-Object System.Collections.ArrayList
     $errors = New-Object System.Collections.ArrayList
     $warnings = New-Object System.Collections.ArrayList
@@ -1414,7 +1441,7 @@ function Invoke-W11CatUninstallTxnGuard {
             if ($null -eq $st) { [void]$errors.Add(($d.Name + ': transaction state missing or unreadable, backup kept')); continue }
             $phase = [string]$st.phase
             if ($phase -eq 'Committed') {
-                $asm = Test-W11CatCommittedTransaction -InstallDir $InstallDir -TxDir $d.FullName -State $st
+                $asm = Test-W11CatCommittedTransaction -InstallDir $InstallDir -TxDir $d.FullName -State $st -BackupEnumerator $BackupEnumerator
                 if ($asm.Verdict -eq 'superseded') {
                     [void]$warnings.Add(($d.Name + ': older committed transaction superseded by a newer verified install (' + (@($asm.Problems) -join '; ') + '); backup kept, not deleted'))
                     continue
@@ -1437,8 +1464,10 @@ function Invoke-W11CatUninstallTxnGuard {
                 continue
             }
             if ($phase -eq 'Preparing' -or $phase -eq 'Staging') {
-                $oldItems = @(Get-ChildItem -LiteralPath (Join-Path $d.FullName 'old') -Force -ErrorAction SilentlyContinue)
-                if ($oldItems.Count -eq 0) {
+                $oldEnum = Get-W11CatBackupDirEntries -Path (Join-Path $d.FullName 'old') -BackupEnumerator $BackupEnumerator
+                if (-not $oldEnum.Ok) {
+                    [void]$errors.Add(($d.Name + ': ' + $phase + ' transaction backup directory enumeration failed (' + $oldEnum.Error + '), transaction kept'))
+                } elseif ($oldEnum.Entries.Count -eq 0) {
                     try { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop; [void]$actions.Add(($d.Name + ': ' + $phase + ' transaction discarded (no installed file was touched)')) }
                     catch { [void]$errors.Add(($d.Name + ': cannot discard ' + $phase + ' transaction: ' + $_.Exception.Message)) }
                 } else {
@@ -1447,12 +1476,12 @@ function Invoke-W11CatUninstallTxnGuard {
                 continue
             }
             if ($phase -eq 'BackingUp' -or $phase -eq 'Deploying' -or $phase -eq 'Verifying' -or $phase -eq 'RolledBack' -or $phase -eq 'Failed') {
-                $mp = Get-W11CatTxManifestProblems -State $st -TxDir $d.FullName
+                $mp = Get-W11CatTxManifestProblems -State $st -TxDir $d.FullName -BackupEnumerator $BackupEnumerator
                 if (-not $mp.Ok) {
                     [void]$errors.Add(($d.Name + ': transaction manifest invalid for ' + $phase + ' phase (' + (@($mp.Problems) -join '; ') + '), backup kept'))
                     continue
                 }
-                $rb = Invoke-W11CatTxRollback -InstallDir $InstallDir -TxDir $d.FullName -State $st
+                $rb = Invoke-W11CatTxRollback -InstallDir $InstallDir -TxDir $d.FullName -State $st -BackupEnumerator $BackupEnumerator
                 if ($rb.Ok) {
                     try {
                         Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop

@@ -791,6 +791,204 @@ try {
     $iLegacyGate = $installText.IndexOf('Invoke-W11CatPreDeployLegacyWatcherStop')
     Check (($iLegacyGate -ge 0) -and ($iDeploy -gt $iLegacyGate) -and ($installText.Substring($iLegacyGate, $iDeploy - $iLegacyGate) -match 'throw')) 'legacy: install.ps1 aborts before file deploy when legacy stop gate fails'
 
+    # ---- 18. backup directory enumeration failure disables auto cleanup ----
+    $enumOldText = 'enum-old-content'
+    $enumNewText = 'enum-new-content'
+    $enumPre = Get-TextSha256 $enumOldText
+    $enumNew = Get-TextSha256 $enumNewText
+    foreach ($kind in @('recovery', 'guard')) {
+        # rollback phase with backup present: enumeration failure must keep target/txn/backup
+        $d = New-InstallDir ('enumfail-' + $kind)
+        $tx = New-W11CatTransaction -InstallDir $d -Version '1' -SourceCommit 'c'
+        $tx.State.files = @([pscustomobject]@{ name = 'w11cat.dll'; existed = $true; preSha = $enumPre; newSha = $enumNew })
+        $targetPath = Join-Path $d 'w11cat.dll'
+        [IO.File]::WriteAllText($targetPath, $enumNewText, $utf8NoBom)
+        $backupPath = Join-Path (Join-Path $tx.Dir 'old') 'w11cat.dll'
+        [IO.File]::WriteAllText($backupPath, $enumOldText, $utf8NoBom)
+        Set-W11CatTxPhase -TxDir $tx.Dir -State $tx.State -Phase 'Deploying'
+        $beforeTarget = Get-FileSha256Hex -Path $targetPath
+        $beforeBackup = Get-FileSha256Hex -Path $backupPath
+        $enumThrow = { param($p) throw 'access denied enumerating backup directory' }
+        if ($kind -eq 'recovery') { $r = Invoke-W11CatTransactionRecovery -InstallDir $d -BackupEnumerator $enumThrow; $etxt = @($r.Errors) -join ' ' }
+        else { $r = Invoke-W11CatUninstallTxnGuard -InstallDir $d -BackupEnumerator $enumThrow; $etxt = @($r.Errors) -join ' ' }
+        Check (-not $r.Ok) ('enum ' + $kind + ' Deploying: rejects enumeration failure')
+        Check ((Get-FileSha256Hex -Path $targetPath) -eq $beforeTarget) ('enum ' + $kind + ' Deploying: target unchanged')
+        Check ((Get-FileSha256Hex -Path $backupPath) -eq $beforeBackup) ('enum ' + $kind + ' Deploying: backup unchanged')
+        Check (Test-Path -LiteralPath $tx.Dir) ('enum ' + $kind + ' Deploying: transaction dir kept')
+        Check ($etxt -match 'enumeration failed') ('enum ' + $kind + ' Deploying: enumeration error recorded')
+
+        # Preparing/Staging auto-discard path must also refuse on enumeration failure
+        $d2 = New-InstallDir ('enumstage-' + $kind)
+        $tx2 = New-W11CatTransaction -InstallDir $d2 -Version '1' -SourceCommit 'c'
+        Set-W11CatTxPhase -TxDir $tx2.Dir -State $tx2.State -Phase 'Staging'
+        if ($kind -eq 'recovery') { $r2 = Invoke-W11CatTransactionRecovery -InstallDir $d2 -BackupEnumerator $enumThrow; $etxt2 = @($r2.Errors) -join ' ' }
+        else { $r2 = Invoke-W11CatUninstallTxnGuard -InstallDir $d2 -BackupEnumerator $enumThrow; $etxt2 = @($r2.Errors) -join ' ' }
+        Check (-not $r2.Ok) ('enum ' + $kind + ' Staging: rejects enumeration failure')
+        Check (Test-Path -LiteralPath $tx2.Dir) ('enum ' + $kind + ' Staging: transaction dir not discarded')
+        Check ($etxt2 -match 'enumeration failed') ('enum ' + $kind + ' Staging: enumeration error recorded')
+
+        # Committed cleanup must also refuse when backup enumeration fails
+        $d3 = New-InstallDir ('enumcomm-' + $kind)
+        [void](New-OldInstall $d3)
+        $deployedSha = Get-FileSha256Hex -Path (Join-Path $d3 'w11cat.dll')
+        $tx3 = New-W11CatTransaction -InstallDir $d3 -Version '1' -SourceCommit 'c'
+        $tx3.State.files = @([pscustomobject]@{ name = 'w11cat.dll'; existed = $true; preSha = ('0' * 64); newSha = $deployedSha })
+        [IO.File]::WriteAllText((Join-Path (Join-Path $tx3.Dir 'old') 'w11cat.dll'), 'committed-old-backup', $utf8NoBom)
+        Set-W11CatTxPhase -TxDir $tx3.Dir -State $tx3.State -Phase 'Committed'
+        if ($kind -eq 'recovery') { $r3 = Invoke-W11CatTransactionRecovery -InstallDir $d3 -BackupEnumerator $enumThrow; $etxt3 = @($r3.Errors) -join ' ' }
+        else { $r3 = Invoke-W11CatUninstallTxnGuard -InstallDir $d3 -BackupEnumerator $enumThrow; $etxt3 = @($r3.Errors) -join ' ' }
+        Check (-not $r3.Ok) ('enum ' + $kind + ' Committed: rejects enumeration failure')
+        Check (Test-Path -LiteralPath $tx3.Dir) ('enum ' + $kind + ' Committed: transaction dir/backup kept')
+        Check ((Get-FileSha256Hex -Path (Join-Path $d3 'w11cat.dll')) -eq $deployedSha) ('enum ' + $kind + ' Committed: target unchanged')
+        Check ($etxt3 -match 'enumeration failed') ('enum ' + $kind + ' Committed: enumeration error recorded')
+    }
+
+    # multi-file transaction: first record valid, second backup corrupted -> preflight fails before any target change
+    foreach ($kind in @('recovery', 'guard')) {
+        $dm = New-InstallDir ('multifile-' + $kind)
+        $txm = New-W11CatTransaction -InstallDir $dm -Version '1' -SourceCommit 'c'
+        $firstOld = 'first-old-good'; $firstNew = 'first-new-deployed'
+        $secondOld = 'second-old-good'; $secondNew = 'second-new-deployed'
+        $txm.State.files = @(
+            [pscustomobject]@{ name = 'w11cat.dll'; existed = $true; preSha = (Get-TextSha256 $firstOld); newSha = (Get-TextSha256 $firstNew) },
+            [pscustomobject]@{ name = 'w11cat-watch.exe'; existed = $true; preSha = (Get-TextSha256 $secondOld); newSha = (Get-TextSha256 $secondNew) }
+        )
+        $firstTarget = Join-Path $dm 'w11cat.dll'
+        $secondTarget = Join-Path $dm 'w11cat-watch.exe'
+        [IO.File]::WriteAllText($firstTarget, $firstNew, $utf8NoBom)
+        [IO.File]::WriteAllText($secondTarget, $secondNew, $utf8NoBom)
+        $firstBackup = Join-Path (Join-Path $txm.Dir 'old') 'w11cat.dll'
+        $secondBackup = Join-Path (Join-Path $txm.Dir 'old') 'w11cat-watch.exe'
+        [IO.File]::WriteAllText($firstBackup, $firstOld, $utf8NoBom)
+        [IO.File]::WriteAllText($secondBackup, 'second-corrupted-backup', $utf8NoBom)
+        Set-W11CatTxPhase -TxDir $txm.Dir -State $txm.State -Phase 'Deploying'
+        $firstBefore = Get-FileSha256Hex -Path $firstTarget
+        $secondBefore = Get-FileSha256Hex -Path $secondTarget
+        $firstBackupBefore = Get-FileSha256Hex -Path $firstBackup
+        $secondBackupBefore = Get-FileSha256Hex -Path $secondBackup
+        if ($kind -eq 'recovery') { $rm = Invoke-W11CatTransactionRecovery -InstallDir $dm; $mtxt = @($rm.Errors) -join ' ' }
+        else { $rm = Invoke-W11CatUninstallTxnGuard -InstallDir $dm; $mtxt = @($rm.Errors) -join ' ' }
+        Check (-not $rm.Ok) ('multifile ' + $kind + ': preflight fails on second backup mismatch')
+        Check ((Get-FileSha256Hex -Path $firstTarget) -eq $firstBefore) ('multifile ' + $kind + ': first target not modified (preflight before any restore)')
+        Check ((Get-FileSha256Hex -Path $secondTarget) -eq $secondBefore) ('multifile ' + $kind + ': second target not modified')
+        Check ((Get-FileSha256Hex -Path $firstBackup) -eq $firstBackupBefore) ('multifile ' + $kind + ': first backup unchanged')
+        Check ((Get-FileSha256Hex -Path $secondBackup) -eq $secondBackupBefore) ('multifile ' + $kind + ': second backup unchanged')
+        Check (Test-Path -LiteralPath $txm.Dir) ('multifile ' + $kind + ': transaction dir kept')
+        Check ($mtxt -match 'backup content hash mismatch') ('multifile ' + $kind + ': mismatch reason recorded')
+    }
+
+    # ---- 19. real uninstall.ps1 path: watcher stop gates abort before destructive cleanup ----
+    $uninstallScript = Join-Path $root 'tools\uninstall.ps1'
+    $uninstallWrapper = Join-Path $tmp 'uninstall_mock_wrapper.ps1'
+    $uninstallWrapperText = @'
+param([string]$UninstallScript, [string]$TargetDir, [string]$Mode, [int]$UnrelatedPid = 0)
+$ErrorActionPreference = 'Continue'
+$qEmpty = { param($f) @() }
+$qThrow = { param($f) throw 'mock cim failure' }
+$watcherExe = Join-Path $TargetDir 'w11cat-watch.exe'
+$watchPs1 = Join-Path $TargetDir 'watch.ps1'
+$WatcherProcessQuery = $null
+$LegacyProcessQuery = $null
+$WatcherStopAction = $null
+$LegacyStopAction = $null
+switch ($Mode) {
+    'watcher-cim-fail' {
+        $WatcherProcessQuery = $qThrow
+        $LegacyProcessQuery = $qEmpty
+    }
+    'watcher-stop-fail' {
+        $WatcherProcessQuery = [scriptblock]::Create("param(`$f) @([pscustomobject]@{ ProcessId = 777001; Name = 'w11cat-watch.exe'; ExecutablePath = '" + $watcherExe + "'; CreationDate = [DateTime]::UtcNow; CommandLine = '--dll fake' })")
+        $LegacyProcessQuery = $qEmpty
+        $WatcherStopAction = { param($id) throw 'mock stop denied' }
+    }
+    'legacy-cim-fail' {
+        $WatcherProcessQuery = $qEmpty
+        $LegacyProcessQuery = $qThrow
+    }
+    'legacy-stop-fail' {
+        $WatcherProcessQuery = $qEmpty
+        $LegacyProcessQuery = [scriptblock]::Create("param(`$f) @([pscustomobject]@{ ProcessId = 777002; Name = 'powershell.exe'; ExecutablePath = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'; CreationDate = [DateTime]::UtcNow; CommandLine = 'powershell.exe -NoProfile -File " + $watchPs1 + "' })")
+        $LegacyStopAction = { param($id) throw 'mock legacy stop denied' }
+    }
+    'unrelated' {
+        $WatcherProcessQuery = $qEmpty
+        $LegacyProcessQuery = [scriptblock]::Create("param(`$f) @([pscustomobject]@{ ProcessId = " + $UnrelatedPid + "; Name = 'powershell.exe'; ExecutablePath = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'; CreationDate = [DateTime]::UtcNow; CommandLine = 'powershell.exe -NoProfile -Command Start-Sleep' })")
+    }
+    default {
+        $WatcherProcessQuery = $qEmpty
+        $LegacyProcessQuery = $qEmpty
+    }
+}
+$params = @{
+    InstallDir = $TargetDir
+    Unattended = $true
+    KeepData = $true
+    WatcherProcessQuery = $WatcherProcessQuery
+    LegacyProcessQuery = $LegacyProcessQuery
+    WatcherStopAction = $WatcherStopAction
+    LegacyStopAction = $LegacyStopAction
+    SkipSystemIntegration = $true
+}
+$global:LASTEXITCODE = 0
+& $UninstallScript @params
+exit $LASTEXITCODE
+'@
+    [IO.File]::WriteAllText($uninstallWrapper, $uninstallWrapperText, $utf8NoBom)
+    function Invoke-UninstallChild([string]$mode, [int]$unrelatedPid = 0) {
+        $local = New-InstallDir ('ulocal-' + $mode)
+        $cfgDir = Join-Path $local 'Win11StartCategoryStudio'
+        New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
+        $cfgPath = Join-Path $cfgDir 'config.json'
+        [IO.File]::WriteAllText($cfgPath, '{"keep":"user-config"}', $utf8NoBom)
+        $inst = New-InstallDir ('uinst-' + $mode)
+        [void](New-OldInstall $inst)
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = 'powershell.exe'
+        $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $uninstallWrapper + '" -UninstallScript "' + $uninstallScript + '" -TargetDir "' + $inst + '" -Mode "' + $mode + '" -UnrelatedPid ' + $unrelatedPid
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $psi.EnvironmentVariables['LOCALAPPDATA'] = $local
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $outText = $proc.StandardOutput.ReadToEnd()
+        $errText = $proc.StandardError.ReadToEnd()
+        $proc.WaitForExit()
+        return [pscustomobject]@{ ExitCode = $proc.ExitCode; StdOut = $outText; StdErr = $errText; InstallDir = $inst; ConfigPath = $cfgPath; Local = $local }
+    }
+    foreach ($m in @(
+        @{ Mode = 'watcher-cim-fail'; LogPattern = 'watcher stop gate FAILED' },
+        @{ Mode = 'watcher-stop-fail'; LogPattern = 'stop watcher failed' },
+        @{ Mode = 'legacy-cim-fail'; LogPattern = 'watcher stop gate FAILED' },
+        @{ Mode = 'legacy-stop-fail'; LogPattern = 'stop legacy watcher failed' }
+    )) {
+        $r = Invoke-UninstallChild -mode $m.Mode
+        Check ($r.ExitCode -ne 0) ('uninstall path ' + $m.Mode + ': exits non-zero')
+        Check ((Test-Path -LiteralPath (Join-Path $r.InstallDir 'w11cat.dll')) -and (Test-Path -LiteralPath (Join-Path $r.InstallDir 'w11cat-watch.exe')) -and (Test-Path -LiteralPath (Join-Path $r.InstallDir 'install.json'))) ('uninstall path ' + $m.Mode + ': program files untouched')
+        Check ((Test-Path -LiteralPath $r.ConfigPath) -and ([IO.File]::ReadAllText($r.ConfigPath) -eq '{"keep":"user-config"}')) ('uninstall path ' + $m.Mode + ': user config untouched')
+        $logPath = Join-Path $r.Local 'w11cat-uninstall.log'
+        $logText = $(if (Test-Path -LiteralPath $logPath) { [IO.File]::ReadAllText($logPath) } else { '' })
+        Check ($logText -match 'watcher stop gate FAILED') ('uninstall path ' + $m.Mode + ': failure written to uninstall log')
+        Check ($logText -match $m.LogPattern) ('uninstall path ' + $m.Mode + ': specific stop failure logged')
+    }
+    $rOk = Invoke-UninstallChild -mode 'success'
+    Check ($rOk.ExitCode -eq 0) 'uninstall path success: exits 0'
+    Check (-not (Test-Path -LiteralPath (Join-Path $rOk.InstallDir 'w11cat.dll'))) 'uninstall path success: w11cat.dll deleted'
+    Check (-not (Test-Path -LiteralPath (Join-Path $rOk.InstallDir 'install.json'))) 'uninstall path success: install.json deleted'
+    Check (Test-Path -LiteralPath $rOk.ConfigPath) 'uninstall path success: user config retained with -KeepData'
+    $logOk = Join-Path $rOk.Local 'w11cat-uninstall.log'
+    Check ((Test-Path -LiteralPath $logOk) -and ([IO.File]::ReadAllText($logOk) -match 'uninstall done')) 'uninstall path success: completion logged'
+    $dummy = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 30') -WindowStyle Hidden -PassThru
+    try {
+        Start-Sleep -Milliseconds 400
+        $rUn = Invoke-UninstallChild -mode 'unrelated' -unrelatedPid ([int]$dummy.Id)
+        Check ($rUn.ExitCode -eq 0) 'uninstall path unrelated: exits 0'
+        Check ([bool](Get-Process -Id $dummy.Id -ErrorAction SilentlyContinue)) 'uninstall path unrelated: unrelated PowerShell process not stopped'
+        Check (-not (Test-Path -LiteralPath (Join-Path $rUn.InstallDir 'w11cat.dll'))) 'uninstall path unrelated: own files deleted'
+    } finally {
+        if ($dummy) { try { if (-not $dummy.HasExited) { Stop-Process -Id $dummy.Id -Force -ErrorAction SilentlyContinue } } catch {} }
+    }
+
     Write-Output ("INSTALL_TESTS pass=" + $script:pass + " fail=" + $script:fail)
 } finally {
     if ($watcherProc) { try { Stop-Process -Id $watcherProc.Id -Force -ErrorAction SilentlyContinue } catch {} }

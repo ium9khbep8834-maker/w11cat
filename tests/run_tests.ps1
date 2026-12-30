@@ -53,6 +53,10 @@ Write-Output '== test_bootstrap.ps1 =='
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'test_bootstrap.ps1')
 if ($LASTEXITCODE -ne 0) { throw 'test_bootstrap failed' }
 
+Write-Output '== test_install.ps1 =='
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'test_install.ps1')
+if ($LASTEXITCODE -ne 0) { throw 'test_install failed' }
+
 Write-Output '== compile + run lifecycle_test =='
 $dll = Join-Path $root 'build\w11cat.dll'
 if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw "missing build\w11cat.dll (run tools/build_zig.ps1 first)" }

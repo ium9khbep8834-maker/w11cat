@@ -677,3 +677,393 @@ public static class W11CatInjector {
 '@
     Add-Type -TypeDefinition $src -Language CSharp
 }
+
+# ============================================================ install transaction + process identity (v2, ASCII only)
+
+function Write-W11CatTextAtomic {
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Text)
+    $tmp = $Path + '.tmp.' + [Guid]::NewGuid().ToString('N')
+    [IO.File]::WriteAllText($tmp, $Text, (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
+}
+
+function Write-W11CatTxState {
+    param([Parameter(Mandatory)][string]$TxDir, [Parameter(Mandatory)]$State)
+    $State.updatedUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    Write-W11CatTextAtomic -Path (Join-Path $TxDir 'state.json') -Text ($State | ConvertTo-Json -Depth 8)
+}
+
+function Read-W11CatTxState {
+    param([Parameter(Mandatory)][string]$TxDir)
+    try {
+        $p = Join-Path $TxDir 'state.json'
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $null }
+        $s = [IO.File]::ReadAllText($p, [Text.Encoding]::UTF8) | ConvertFrom-Json
+        if ($null -eq $s -or -not $s.phase) { return $null }
+        if (-not ($s.PSObject.Properties.Name -contains 'files')) { $s | Add-Member -NotePropertyName files -NotePropertyValue @() -Force }
+        return $s
+    } catch { return $null }
+}
+
+function Remove-W11CatEmptyTxnRoot {
+    param([Parameter(Mandatory)][string]$InstallDir)
+    $root = Join-Path $InstallDir '.txn'
+    if (Test-Path -LiteralPath $root -PathType Container) {
+        try { if (@(Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue).Count -eq 0) { Remove-Item -LiteralPath $root -Force -ErrorAction Stop } } catch {}
+    }
+}
+
+function Set-W11CatTxPhase {
+    param([Parameter(Mandatory)][string]$TxDir, [Parameter(Mandatory)]$State, [Parameter(Mandatory)][string]$Phase, [string]$ErrorText = '')
+    $State.phase = $Phase
+    if ($ErrorText) { $State.error = $ErrorText }
+    Write-W11CatTxState -TxDir $TxDir -State $State
+}
+
+function New-W11CatTransaction {
+    param([Parameter(Mandatory)][string]$InstallDir, [string]$Version = '', [string]$SourceCommit = '')
+    $txnRoot = Join-Path $InstallDir '.txn'
+    New-Item -ItemType Directory -Force -Path $txnRoot | Out-Null
+    $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ') + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    $tx = Join-Path $txnRoot $stamp
+    New-Item -ItemType Directory -Force -Path (Join-Path $tx 'new'), (Join-Path $tx 'old') | Out-Null
+    $state = [pscustomobject]@{
+        schema = 1
+        stamp = $stamp
+        version = $Version
+        sourceCommit = $SourceCommit
+        phase = 'Preparing'
+        result = ''
+        error = ''
+        startedUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        updatedUtc = ''
+        files = @()
+    }
+    Write-W11CatTxState -TxDir $tx -State $state
+    return [pscustomobject]@{ Dir = $tx; State = $state }
+}
+
+# Restores the state recorded BEFORE a transaction started. Idempotent: safe to call
+# again after a crash during the previous rollback because backups stay in old\.
+function Invoke-W11CatTxRollback {
+    param([Parameter(Mandatory)][string]$InstallDir, [Parameter(Mandatory)][string]$TxDir, [Parameter(Mandatory)]$State)
+    $restored = New-Object System.Collections.ArrayList
+    $removed = New-Object System.Collections.ArrayList
+    $unchanged = New-Object System.Collections.ArrayList
+    $failed = New-Object System.Collections.ArrayList
+    foreach ($f in @($State.files)) {
+        $name = [string]$f.name
+        if (-not $name -or $name -match '[\\/:]' -or $name -eq '.' -or $name -eq '..') {
+            [void]$failed.Add(('invalid manifest name: ' + $name)); continue
+        }
+        $target = Join-Path $InstallDir $name
+        $old = Join-Path (Join-Path $TxDir 'old') $name
+        if ([bool]$f.existed) {
+            if (Test-Path -LiteralPath $old -PathType Leaf) {
+                try {
+                    Copy-Item -LiteralPath $old -Destination $target -Force -ErrorAction Stop
+                    $h = Get-FileSha256Hex -Path $target
+                    if ($h -ne ([string]$f.preSha).ToLowerInvariant()) { [void]$failed.Add(($name + ': restored content hash mismatch')) }
+                    else { [void]$restored.Add($name) }
+                } catch { [void]$failed.Add(($name + ': restore failed: ' + $_.Exception.Message)) }
+            } elseif (Test-Path -LiteralPath $target -PathType Leaf) {
+                if ((Get-FileSha256Hex -Path $target) -eq ([string]$f.preSha).ToLowerInvariant()) { [void]$unchanged.Add($name) }
+                else { [void]$failed.Add(($name + ': backup missing and installed file differs from previous version')) }
+            } else {
+                [void]$failed.Add(($name + ': backup missing and installed file missing'))
+            }
+        } else {
+            if (Test-Path -LiteralPath $target -PathType Leaf) {
+                if ((Get-FileSha256Hex -Path $target) -eq ([string]$f.newSha).ToLowerInvariant()) {
+                    try { Remove-Item -LiteralPath $target -Force -ErrorAction Stop; [void]$removed.Add($name) }
+                    catch { [void]$failed.Add(($name + ': cannot remove newly deployed file: ' + $_.Exception.Message)) }
+                } else {
+                    [void]$failed.Add(($name + ': new-only file exists with unexpected content, left in place'))
+                }
+            }
+        }
+    }
+    return [pscustomobject]@{ Ok = ($failed.Count -eq 0); Restored = @($restored); Removed = @($removed); Unchanged = @($unchanged); Failed = @($failed) }
+}
+
+# Handles leftover transaction directories from an interrupted install/rollback.
+#  - Committed:       deployed files already verified -> only stale backups are removed.
+#  - Preparing/Staging: no installed file was touched -> transaction dir discarded.
+#  - BackingUp/Deploying/Verifying/RolledBack/Failed: roll back to previous files.
+#  - Unreadable state or failed rollback: keep everything and report failure (caller must stop).
+function Invoke-W11CatTransactionRecovery {
+    param([Parameter(Mandatory)][string]$InstallDir)
+    $actions = New-Object System.Collections.ArrayList
+    $pending = New-Object System.Collections.ArrayList
+    $errors = New-Object System.Collections.ArrayList
+    $txnRoot = Join-Path $InstallDir '.txn'
+    if (Test-Path -LiteralPath $txnRoot -PathType Container) {
+        foreach ($d in @(Get-ChildItem -LiteralPath $txnRoot -Directory -Force -ErrorAction SilentlyContinue | Sort-Object Name)) {
+            $st = Read-W11CatTxState -TxDir $d.FullName
+            if ($null -eq $st) {
+                [void]$errors.Add(($d.Name + ': transaction state missing or unreadable, backups kept'))
+                [void]$pending.Add($d.FullName)
+                continue
+            }
+            $phase = [string]$st.phase
+            if ($phase -eq 'Committed') {
+                # Deployed files were already verified before Committed; stale backups are
+                # cosmetic. If a backup is still locked (e.g. by a running old process) the
+                # next run retries; this must never block a new install.
+                try { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop; [void]$actions.Add(($d.Name + ': committed transaction cleaned')) }
+                catch { [void]$actions.Add(($d.Name + ': committed transaction backup still locked, cleanup deferred')) }
+                continue
+            }
+            if ($phase -eq 'Preparing' -or $phase -eq 'Staging') {
+                $oldItems = @(Get-ChildItem -LiteralPath (Join-Path $d.FullName 'old') -Force -ErrorAction SilentlyContinue)
+                if ($oldItems.Count -eq 0) {
+                    try { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop; [void]$actions.Add(($d.Name + ': interrupted ' + $phase + ' transaction discarded (no installed file was touched)')) }
+                    catch { [void]$errors.Add(($d.Name + ': cannot discard ' + $phase + ' transaction: ' + $_.Exception.Message)); [void]$pending.Add($d.FullName) }
+                } else {
+                    [void]$errors.Add(($d.Name + ': ' + $phase + ' transaction has unexpected backup files, kept for inspection'))
+                    [void]$pending.Add($d.FullName)
+                }
+                continue
+            }
+            if ($phase -eq 'BackingUp' -or $phase -eq 'Deploying' -or $phase -eq 'Verifying' -or $phase -eq 'RolledBack' -or $phase -eq 'Failed') {
+                $rb = Invoke-W11CatTxRollback -InstallDir $InstallDir -TxDir $d.FullName -State $st
+                if ($rb.Ok) {
+                    try {
+                        Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop
+                        [void]$actions.Add(($d.Name + ': interrupted at ' + $phase + ' -> rolled back to previous version (' + $rb.Restored.Count + ' restored, ' + $rb.Removed.Count + ' removed)'))
+                    } catch {
+                        [void]$errors.Add(($d.Name + ': rolled back but cannot remove transaction dir: ' + $_.Exception.Message)); [void]$pending.Add($d.FullName)
+                    }
+                } else {
+                    [void]$errors.Add(($d.Name + ': rollback of interrupted ' + $phase + ' transaction failed: ' + ($rb.Failed -join '; ')))
+                    [void]$pending.Add($d.FullName)
+                }
+                continue
+            }
+            [void]$errors.Add(($d.Name + ': unknown transaction phase "' + $phase + '", backups kept'))
+            [void]$pending.Add($d.FullName)
+        }
+    }
+    if ($errors.Count -eq 0) { Remove-W11CatEmptyTxnRoot -InstallDir $InstallDir }
+    return [pscustomobject]@{ Ok = ($errors.Count -eq 0); Actions = @($actions); Errors = @($errors); PendingDirs = @($pending) }
+}
+
+# A legacy `.backup-*` / `.stage-*` directory is recognised as w11cat's only when every
+# file inside carries a w11cat artifact name (used before deleting such leftovers).
+function Test-W11CatOwnedResidueDir {
+    param([Parameter(Mandatory)][string]$Dir)
+    $known = @('w11cat.dll', 'w11cat-watch.exe', 'watch.ps1', 'uninstall.ps1', 'security-common.ps1', 'SHA256SUMS.txt', 'release.json', 'install.json')
+    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { return $false }
+    $files = @(Get-ChildItem -LiteralPath $Dir -Recurse -Force -File -ErrorAction SilentlyContinue)
+    if ($files.Count -eq 0) { return $false }
+    foreach ($f in $files) { if ($known -notcontains $f.Name) { return $false } }
+    return $true
+}
+
+# Best-effort removal of legacy transaction leftovers; only called AFTER a successful
+# commit. Locked/foreign directories are kept and reported.
+function Remove-W11CatLegacyResidue {
+    param([Parameter(Mandatory)][string]$InstallDir)
+    $removed = New-Object System.Collections.ArrayList
+    $kept = New-Object System.Collections.ArrayList
+    foreach ($d in @(Get-ChildItem -LiteralPath $InstallDir -Force -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '.backup-*' -or $_.Name -like '.stage-*' })) {
+        if (-not (Test-W11CatOwnedResidueDir -Dir $d.FullName)) { [void]$kept.Add(($d.Name + ': not recognised as w11cat leftover')); continue }
+        try { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop; [void]$removed.Add($d.Name) }
+        catch { [void]$kept.Add(($d.Name + ': locked or in use')) }
+    }
+    return [pscustomobject]@{ Removed = @($removed); Kept = @($kept) }
+}
+
+# Transactional deploy:
+#   Preparing -> Staging -> BackingUp -> Deploying -> Verifying -> Committed
+# On any failure: rollback to the exact previous files; if rollback itself fails the
+# transaction dir is preserved with phase=Failed for the next run to retry.
+function Invoke-W11CatFileDeploy {
+    param(
+        [Parameter(Mandatory)][string]$InstallDir,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Files,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Hashes,
+        [scriptblock]$PostVerify = $null,
+        [string]$Version = '',
+        [string]$SourceCommit = ''
+    )
+    $tx = New-W11CatTransaction -InstallDir $InstallDir -Version $Version -SourceCommit $SourceCommit
+    $dir = $tx.Dir
+    $state = $tx.State
+    try {
+        $meta = New-Object System.Collections.ArrayList
+        foreach ($name in @($Files.Keys)) {
+            $src = [string]$Files[$name]
+            if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw ('staging source missing: ' + $name) }
+            $staged = Join-Path (Join-Path $dir 'new') $name
+            Copy-Item -LiteralPath $src -Destination $staged -Force -ErrorAction Stop
+            $stagedSha = Get-FileSha256Hex -Path $staged
+            if ($Hashes.Contains($name)) {
+                $want = ([string]$Hashes[$name]).ToLowerInvariant()
+                if ($stagedSha -ne $want) { throw ('staged content hash mismatch: ' + $name) }
+            }
+            $target = Join-Path $InstallDir $name
+            $existed = Test-Path -LiteralPath $target -PathType Leaf
+            $preSha = ''
+            if ($existed) { $preSha = Get-FileSha256Hex -Path $target }
+            [void]$meta.Add([pscustomobject]@{ name = $name; existed = [bool]$existed; preSha = $preSha; newSha = $stagedSha })
+        }
+        $state.files = @($meta)
+        Set-W11CatTxPhase -TxDir $dir -State $state -Phase 'Staging'
+
+        Set-W11CatTxPhase -TxDir $dir -State $state -Phase 'BackingUp'
+        foreach ($m in $meta) {
+            if ($m.existed) { Move-Item -LiteralPath (Join-Path $InstallDir $m.name) -Destination (Join-Path (Join-Path $dir 'old') $m.name) -Force -ErrorAction Stop }
+        }
+
+        Set-W11CatTxPhase -TxDir $dir -State $state -Phase 'Deploying'
+        foreach ($m in $meta) {
+            Move-Item -LiteralPath (Join-Path (Join-Path $dir 'new') $m.name) -Destination (Join-Path $InstallDir $m.name) -Force -ErrorAction Stop
+        }
+
+        Set-W11CatTxPhase -TxDir $dir -State $state -Phase 'Verifying'
+        foreach ($m in $meta) {
+            $h = Get-FileSha256Hex -Path (Join-Path $InstallDir $m.name)
+            if ($h -ne $m.newSha) { throw ('deployed file changed before verification: ' + $m.name) }
+        }
+        if ($PostVerify) { & $PostVerify }
+
+        Set-W11CatTxPhase -TxDir $dir -State $state -Phase 'Committed'
+        $cleanupOk = $true
+        try { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Stop } catch { $cleanupOk = $false }
+        if ($cleanupOk) { Remove-W11CatEmptyTxnRoot -InstallDir $InstallDir }
+        return [pscustomobject]@{ Ok = $true; Error = ''; TxDir = $(if ($cleanupOk) { '' } else { $dir }); Rollback = $null; Deployed = @($meta | ForEach-Object { $_.name }) }
+    } catch {
+        $errText = $_.Exception.Message
+        try { Set-W11CatTxPhase -TxDir $dir -State $state -Phase 'Failed' -ErrorText $errText } catch {}
+        $rb = Invoke-W11CatTxRollback -InstallDir $InstallDir -TxDir $dir -State $state
+        $final = $(if ($rb.Ok) { 'RolledBack' } else { 'Failed' })
+        try { Set-W11CatTxPhase -TxDir $dir -State $state -Phase $final -ErrorText $errText } catch {}
+        if ($rb.Ok) {
+            try { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Stop; Remove-W11CatEmptyTxnRoot -InstallDir $InstallDir } catch {}
+        } else {
+            try { Remove-Item -LiteralPath (Join-Path $dir 'new') -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+        }
+        return [pscustomobject]@{ Ok = $false; Error = $errText; TxDir = $dir; Rollback = $rb; Deployed = @() }
+    }
+}
+
+function Read-W11CatKeyValueFile {
+    param([Parameter(Mandatory)][string]$Path)
+    try {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+        $kv = @{}
+        foreach ($ln in [IO.File]::ReadAllLines($Path, [Text.Encoding]::UTF8)) {
+            $i = $ln.IndexOf('=')
+            if ($i -gt 0) { $kv[$ln.Substring(0, $i)] = $ln.Substring($i + 1) }
+        }
+        return $kv
+    } catch { return $null }
+}
+
+function ConvertTo-W11CatUtc {
+    param([string]$Text)
+    try { return [DateTime]::Parse($Text, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal) }
+    catch { return $null }
+}
+
+# Determines which `w11cat-watch.exe` processes belong to THIS installation:
+#  - path evidence:   readable ExecutablePath equals <InstallDir>\w11cat-watch.exe
+#  - status evidence: watch.state in InstallDir names the pid, its exe/dll paths match
+#                     this install, and the process creation time matches started_utc.
+# Anything else is reported as Unknown and must NOT be stopped.
+function Get-W11CatWatcherInfo {
+    param([Parameter(Mandatory)][string]$InstallDir)
+    $watcher = Join-Path $InstallDir 'w11cat-watch.exe'
+    $dll = Join-Path $InstallDir 'w11cat.dll'
+    $state = Read-W11CatKeyValueFile -Path (Join-Path $InstallDir 'watch.state')
+    if ($state -and $state['version'] -ne '1') { $state = $null }
+    $confirmed = New-Object System.Collections.ArrayList
+    $unknown = New-Object System.Collections.ArrayList
+    foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='w11cat-watch.exe'" -ErrorAction SilentlyContinue)) {
+        $procId = [int]$p.ProcessId
+        $exe = [string]$p.ExecutablePath
+        $evidence = ''
+        if ($exe) {
+            $norm = Resolve-SafeLocalPath -Path $exe
+            if ($norm) {
+                if ($norm -ieq $watcher) { $evidence = 'path' }
+                else {
+                    # A watcher moved into our own backup/residue dir (contains-install-dir path) is still ours.
+                    $prefix = $InstallDir.TrimEnd('\') + '\'
+                    if (($norm.Length -gt $prefix.Length) -and $norm.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase) -and ([IO.Path]::GetFileName($norm) -ieq 'w11cat-watch.exe')) { $evidence = 'install-dir-path' }
+                }
+            }
+        }
+        if (-not $evidence -and $state -and ($state['pid'] -eq [string]$procId)) {
+            $exeOk = (-not $state['exe']) -or ($state['exe'] -ieq $watcher) -or ([IO.Path]::GetFileName($state['exe']) -ieq 'w11cat-watch.exe')
+            $dllOk = ([string]$state['dll']) -ieq $dll
+            $startOk = $false
+            if ($p.CreationDate -and $state['started_utc']) {
+                $st = ConvertTo-W11CatUtc -Text $state['started_utc']
+                if ($st) { if ([Math]::Abs(($p.CreationDate.ToUniversalTime() - $st).TotalSeconds) -le 3) { $startOk = $true } }
+            }
+            if ($exeOk -and $dllOk -and $startOk) { $evidence = 'status' }
+        }
+        if ($evidence) { [void]$confirmed.Add([pscustomobject]@{ Pid = $procId; Exe = $exe; Evidence = $evidence }) }
+        else { [void]$unknown.Add([pscustomobject]@{ Pid = $procId; Exe = $exe; Reason = 'ownership could not be confirmed for this install' }) }
+    }
+    return [pscustomobject]@{ Confirmed = @($confirmed); Unknown = @($unknown); State = $state }
+}
+
+# Stops only processes confirmed to belong to this install; returns what was kept.
+function Stop-W11CatWatchers {
+    param([Parameter(Mandatory)][string]$InstallDir)
+    $info = Get-W11CatWatcherInfo -InstallDir $InstallDir
+    $stopped = New-Object System.Collections.ArrayList
+    $failed = New-Object System.Collections.ArrayList
+    foreach ($c in $info.Confirmed) {
+        try {
+            Stop-Process -Id $c.Pid -Force -ErrorAction Stop
+            [void]$stopped.Add([pscustomobject]@{ Pid = $c.Pid; Evidence = $c.Evidence })
+        } catch { [void]$failed.Add(($c.Pid.ToString() + ': ' + $_.Exception.Message)) }
+    }
+    foreach ($c in $info.Confirmed) {
+        for ($i = 0; $i -lt 30; $i++) {
+            if (-not (Get-Process -Id $c.Pid -ErrorAction SilentlyContinue)) { break }
+            Start-Sleep -Milliseconds 100
+        }
+    }
+    return [pscustomobject]@{ Stopped = @($stopped); Failed = @($failed); Unknown = @($info.Unknown) }
+}
+
+# After Start-Process, waits until the NEW watcher proves it is the one running for this
+# install: same pid alive, executable path matches (when readable), and watch.state in
+# this install names that pid + our dll path + matching start time.
+function Wait-W11CatWatcherReady {
+    param([Parameter(Mandatory)][string]$InstallDir, [Parameter(Mandatory)][int]$ProcessId, [int]$TimeoutSeconds = 10)
+    $watcher = Join-Path $InstallDir 'w11cat-watch.exe'
+    $dll = Join-Path $InstallDir 'w11cat.dll'
+    $statePath = Join-Path $InstallDir 'watch.state'
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $lastReason = 'watcher did not report ready'
+    do {
+        $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $ProcessId) -ErrorAction SilentlyContinue
+        if (-not $p) { return [pscustomobject]@{ Ok = $false; Reason = 'watcher process exited during startup'; State = $null } }
+        $exe = [string]$p.ExecutablePath
+        if ($exe -and ((Resolve-SafeLocalPath -Path $exe) -ine $watcher)) {
+            return [pscustomobject]@{ Ok = $false; Reason = ('unexpected executable path: ' + $exe); State = $null }
+        }
+        $state = Read-W11CatKeyValueFile -Path $statePath
+        if ($state -and ($state['version'] -eq '1') -and ($state['pid'] -eq [string]$ProcessId) -and ([string]$state['dll']) -ieq $dll) {
+            $startOk = $true
+            if ($p.CreationDate -and $state['started_utc']) {
+                $st = ConvertTo-W11CatUtc -Text $state['started_utc']
+                if ($st) { if ([Math]::Abs(($p.CreationDate.ToUniversalTime() - $st).TotalSeconds) -gt 3) { $startOk = $false } }
+            }
+            if ($startOk) {
+                return [pscustomobject]@{ Ok = $true; Reason = ''; State = $state; Exe = $exe; DllSha256 = [string]$state['dll_sha256'] }
+            }
+            $lastReason = 'watch.state start time does not match process'
+        } elseif ($state -and ($state['pid'] -ne [string]$ProcessId)) {
+            $lastReason = ('watch.state belongs to another pid (' + $state['pid'] + ')')
+        }
+        Start-Sleep -Milliseconds 200
+    } while ((Get-Date) -lt $deadline)
+    return [pscustomobject]@{ Ok = $false; Reason = $lastReason; State = $null }
+}

@@ -84,25 +84,16 @@ if (Test-Path -LiteralPath $lnk) {
     else { Warn '启动目录存在 w11cat.lnk，但目标不是本 w11cat，已保留'; ULog 'kept foreign startup shortcut' }
 }
 
-# ---------- 2. 结束常驻进程（仅限本安装目录） ----------
+# ---------- 2. 结束常驻进程（仅限经身份确认属于本安装的 watcher） ----------
 Step 2 '结束常驻跟随进程'
 $killed = 0
-$ourWatcher = Join-Path $InstallDir 'w11cat-watch.exe'
-foreach ($wp in @(Get-CimInstance Win32_Process -Filter "Name='w11cat-watch.exe'" -ErrorAction SilentlyContinue)) {
-    try {
-        $wx = [string]$wp.ExecutablePath
-        $ours = $false
-        if ($wx) {
-            $safeWx = Resolve-SafeLocalPath -Path $wx
-            if ($safeWx -and ($safeWx -ieq $ourWatcher)) { $ours = $true }
-        } elseif (-not (Test-Path -LiteralPath $ourWatcher)) {
-            # Path unreadable and our own install dir is already gone: the singleton
-            # w11cat-watch.exe can only belong to a w11cat installation.
-            $ours = $true
-        }
-        if ($ours) { Stop-Process -Id ([int]$wp.ProcessId) -Force -ErrorAction SilentlyContinue; $killed++ }
-    } catch {}
+$wStop = Stop-W11CatWatchers -InstallDir $InstallDir
+foreach ($s in @($wStop.Stopped)) { $killed++; ULog ("stopped watcher pid=" + $s.Pid + " evidence=" + $s.Evidence) }
+foreach ($u in @($wStop.Unknown)) {
+    Warn ("发现无法确认归属的 w11cat-watch 进程（pid=" + $u.Pid + "），已保留不结束")
+    ULog ("kept unconfirmed w11cat-watch pid=" + $u.Pid + " exe=" + $u.Exe + " reason=" + $u.Reason)
 }
+foreach ($f in @($wStop.Failed)) { Warn ("结束 watcher 失败：" + $f); ULog ("stop watcher failed: " + $f) }
 $watcherCmd = Join-Path $InstallDir 'watch.ps1'
 $legacy = Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -and ($_.CommandLine.IndexOf($watcherCmd, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) }
@@ -162,7 +153,7 @@ if (Test-Path -LiteralPath $InstallDir) {
         Warn '安装目录缺少 w11cat 身份标记且不是已知旧版布局，已拒绝删除该目录'
         ULog 'refused to delete directory without ownership marker'
     } else {
-        $ownFiles = @('w11cat.dll', 'w11cat-watch.exe', 'watch.ps1', 'uninstall.ps1', 'security-common.ps1', 'SHA256SUMS.txt', 'release.json', 'install.json')
+        $ownFiles = @('w11cat.dll', 'w11cat-watch.exe', 'watch.ps1', 'uninstall.ps1', 'security-common.ps1', 'SHA256SUMS.txt', 'release.json', 'install.json', 'watch.state')
         $removed = 0
         $failedFiles = @()
         foreach ($name in $ownFiles) {
@@ -182,8 +173,15 @@ if (Test-Path -LiteralPath $InstallDir) {
         if (Test-Path -LiteralPath $logsDir -PathType Container) {
             try { if (@(Get-ChildItem -LiteralPath $logsDir -Force -ErrorAction SilentlyContinue).Count -eq 0) { Remove-Item -LiteralPath $logsDir -Force -ErrorAction SilentlyContinue } } catch {}
         }
+        # 事务目录属于本安装（位于已通过身份校验的目录内）：一并清理
+        $txnDir = Join-Path $InstallDir '.txn'
+        if (Test-Path -LiteralPath $txnDir -PathType Container) {
+            try { Remove-Item -LiteralPath $txnDir -Recurse -Force -ErrorAction Stop; ULog 'removed own txn dir' } catch { Warn '事务目录未能完全清理，已保留'; ULog 'txn dir removal incomplete' }
+        }
+        # 旧版遗留的 .backup-* / .stage-*：只删除确属 w11cat 的残留，未知归属保留
         foreach ($d in @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.PSIsContainer -and ($_.Name -like '.stage-*' -or $_.Name -like '.backup-*') })) {
-            try { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop } catch {}
+            if (-not (Test-W11CatOwnedResidueDir -Dir $d.FullName)) { Warn ("保留无法确认归属的目录：" + $d.Name); continue }
+            try { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop } catch { Warn ("旧备份目录被占用，已保留：" + $d.Name) }
         }
         if (Test-Path -LiteralPath $InstallDir -PathType Container) {
             $left = @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue)

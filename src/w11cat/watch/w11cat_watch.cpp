@@ -8,6 +8,7 @@
 #include <shellapi.h>
 #include <cstdio>
 #include <cwchar>
+#include <cwctype>
 #include <cstdarg>
 #include <cstdint>
 #include <string>
@@ -119,6 +120,69 @@ static bool IsHex64(const std::string& s) {
     return true;
 }
 
+static std::string W2U8(std::wstring const& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string s((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+static std::string UtcIsoNow() {
+    SYSTEMTIME st{};
+    GetSystemTime(&st);
+    char buf[40]{};
+    snprintf(buf, sizeof(buf), "%04u-%02u-%02uT%02u:%02u:%02uZ",
+             (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay,
+             (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond);
+    return std::string(buf);
+}
+
+// Per-installation mutex: derived from the normalized executable directory so two
+// different w11cat installations (or user sessions) do not block each other, while
+// one installation still runs at most one resident watcher per session.
+static std::wstring MutexNameForDir(std::wstring const& dir) {
+    std::wstring lower;
+    lower.reserve(dir.size());
+    for (wchar_t c : dir) lower.push_back((wchar_t)towlower(c));
+    ULONGLONG h = 1469598103934665603ULL;
+    for (wchar_t c : lower) {
+        h ^= (ULONGLONG)(unsigned short)c;
+        h *= 1099511628211ULL;
+    }
+    wchar_t buf[64]{};
+    swprintf(buf, 64, L"Local\\w11cat_watch_%016llX", (unsigned long long)h);
+    return std::wstring(buf);
+}
+
+static std::wstring g_statePath;
+static std::string g_startedUtc;
+static std::string g_dllShaForState;
+
+// Diagnostic status file (exe directory, same ACL as the installed binaries).
+// Written by the resident watcher itself; the installer/uninstaller combines it
+// with process name + creation time to confirm a process belongs to this install.
+static void WriteStateFile(std::wstring const& dll, DWORD injectedPid) {
+    if (g_statePath.empty()) return;
+    std::string text = "version=1\n";
+    text += "pid=" + std::to_string((unsigned long)GetCurrentProcessId()) + "\n";
+    text += "exe=" + W2U8(FullPathOf(GetModulePath(nullptr))) + "\n";
+    text += "dll=" + W2U8(FullPathOf(dll)) + "\n";
+    text += "dll_sha256=" + g_dllShaForState + "\n";
+    text += "started_utc=" + g_startedUtc + "\n";
+    text += "updated_utc=" + UtcIsoNow() + "\n";
+    text += "injected_pid=" + std::to_string((unsigned long)injectedPid) + "\n";
+    std::wstring tmp = g_statePath + L".tmp";
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, tmp.c_str(), L"wb") != 0 || !f) return;
+    fwrite(text.data(), 1, text.size(), f);
+    fclose(f);
+    if (!MoveFileExW(tmp.c_str(), g_statePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(g_statePath.c_str());
+        MoveFileExW(tmp.c_str(), g_statePath.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+}
 static std::string LowerAscii(std::string s) {
     for (char& c : s) if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');
     return s;
@@ -434,6 +498,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         if (pos != std::wstring::npos) exeDir = exeFull.substr(0, pos);
     }
     std::wstring expectedDll = exeDir.empty() ? L"" : exeDir + L"\\w11cat.dll";
+    g_statePath = exeDir.empty() ? L"" : exeDir + L"\\watch.state";
 
     std::wstring dllArg;
     int interval = 800;
@@ -507,10 +572,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         return ok ? 0 : 2;
     }
 
-    HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\w11cat_watch_singleton");
-    if (mtx && GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    std::wstring mutexName = MutexNameForDir(exeDir);
+    HANDLE mtx = CreateMutexW(nullptr, TRUE, mutexName.c_str());
+    if (mtx && GetLastError() == ERROR_ALREADY_EXISTS) {
+        LogLine(L"watcher already running for this install dir (%s); exit pid=%lu", mutexName.c_str(), GetCurrentProcessId());
+        return 0;
+    }
+    g_startedUtc = UtcIsoNow();
+    g_dllShaForState = hashSkipped ? std::string("dev-unsafe") : expectedHash;
+    WriteStateFile(dll, 0);
 
-    LogLine(L"watcher start pid=%lu dll=%s interval=%d", GetCurrentProcessId(), dll.c_str(), interval);
+    LogLine(L"watcher start pid=%lu dll=%s interval=%d state=%s", GetCurrentProcessId(), dll.c_str(), interval, g_statePath.c_str());
 
     std::map<DWORD, ULONGLONG> retryAfter;
     std::map<DWORD, ULONGLONG> lastInject;
@@ -569,6 +641,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                         retryAfter.erase(pid);
                         if (startKey) injectedAt[pid] = startKey;
                         LogLine(L"injected pid=%lu module=0x%s", pid, res.c_str() + 2);
+                        WriteStateFile(dll, pid);
                     } else {
                         int fc = ++failCount[pid];
                         retryAfter[pid] = now + 30000;

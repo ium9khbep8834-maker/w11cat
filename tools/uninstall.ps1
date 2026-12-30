@@ -60,7 +60,7 @@ if ($task) {
             Ok '已删除属于 w11cat 的计划任务'
             ULog 'removed owned scheduled task w11cat'
         } catch {
-            Warn ("删除计划任务失败：" + $_.Exception.Message)
+            Warn ("删除计划任务失败：" + $_.Exception.Message + "（任务仍会保留；请以管理员身份重跑卸载以移除 " + $taskName + "）")
             ULog ("failed to remove task: " + $_.Exception.Message)
         }
     } else {
@@ -88,12 +88,19 @@ if (Test-Path -LiteralPath $lnk) {
 Step 2 '结束常驻跟随进程'
 $killed = 0
 $ourWatcher = Join-Path $InstallDir 'w11cat-watch.exe'
-foreach ($p in @(Get-Process -Name 'w11cat-watch' -ErrorAction SilentlyContinue)) {
+foreach ($wp in @(Get-CimInstance Win32_Process -Filter "Name='w11cat-watch.exe'" -ErrorAction SilentlyContinue)) {
     try {
-        if ($p.Path -and ((Resolve-SafeLocalPath -Path $p.Path) -ieq $ourWatcher)) {
-            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-            $killed++
+        $wx = [string]$wp.ExecutablePath
+        $ours = $false
+        if ($wx) {
+            $safeWx = Resolve-SafeLocalPath -Path $wx
+            if ($safeWx -and ($safeWx -ieq $ourWatcher)) { $ours = $true }
+        } elseif (-not (Test-Path -LiteralPath $ourWatcher)) {
+            # Path unreadable and our own install dir is already gone: the singleton
+            # w11cat-watch.exe can only belong to a w11cat installation.
+            $ours = $true
         }
+        if ($ours) { Stop-Process -Id ([int]$wp.ProcessId) -Force -ErrorAction SilentlyContinue; $killed++ }
     } catch {}
 }
 $watcherCmd = Join-Path $InstallDir 'watch.ps1'
@@ -175,8 +182,8 @@ if (Test-Path -LiteralPath $InstallDir) {
         if (Test-Path -LiteralPath $logsDir -PathType Container) {
             try { if (@(Get-ChildItem -LiteralPath $logsDir -Force -ErrorAction SilentlyContinue).Count -eq 0) { Remove-Item -LiteralPath $logsDir -Force -ErrorAction SilentlyContinue } } catch {}
         }
-        foreach ($d in @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.PSIsContainer -and $_.Name -like '.stage-*' })) {
-            try { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+        foreach ($d in @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.PSIsContainer -and ($_.Name -like '.stage-*' -or $_.Name -like '.backup-*') })) {
+            try { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop } catch {}
         }
         if (Test-Path -LiteralPath $InstallDir -PathType Container) {
             $left = @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue)

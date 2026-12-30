@@ -30,7 +30,7 @@ if (-not $DllSource) { $DllSource = Join-Path $repo 'dist\w11cat.dll' }
 $watchSource = Join-Path $repo 'dist\w11cat-watch.exe'
 $sumsSource = Join-Path $repo 'dist\SHA256SUMS.txt'
 $releaseJsonPath = Join-Path $repo 'release\release.json'
-$version = '1.0.0'
+$version = '1.0.1'
 $sourceCommit = ''
 if (-not $InstallDir) { $InstallDir = Join-Path $env:LOCALAPPDATA 'w11cat' }
 $installLogDir = ''
@@ -96,14 +96,28 @@ try {
     $InstallDir = $resolvedInstallDir
     if (Test-Path -LiteralPath $InstallDir) {
         if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) { throw "安装目录路径已被文件占用：$InstallDir" }
+        # Best-effort cleanup of leftover transaction dirs from an interrupted install or a watcher
+        # that was still running during a previous upgrade/uninstall (e.g. .backup-*\w11cat-watch.exe).
+        # Only ever done inside a directory proven to belong to w11cat.
+        $cleanupTx = {
+            foreach ($tx in @(Get-ChildItem -LiteralPath $InstallDir -Force -Directory -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Name -like '.backup-*' -or $_.Name -like '.stage-*' })) {
+                try { Remove-Item -LiteralPath $tx.FullName -Recurse -Force -ErrorAction Stop } catch {}
+            }
+        }
         $existingMarker = Read-InstallMarker -InstallDir $InstallDir
         if ($null -ne $existingMarker) {
             if (-not (Test-InstallDirOwned -InstallDir $InstallDir)) { throw "安装目录的 install.json 校验不通过，拒绝覆盖：$InstallDir" }
+            & $cleanupTx
         } else {
             $existingItems = @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue)
             if ($existingItems.Count -gt 0) {
                 $isLegacy = (Test-Path -LiteralPath (Join-Path $InstallDir 'w11cat.dll')) -and (Test-Path -LiteralPath (Join-Path $InstallDir 'w11cat-watch.exe'))
-                if (-not $isLegacy) { throw "目标目录非空且不是 w11cat 安装目录，拒绝覆盖：$InstallDir" }
+                $onlyOurLeftovers = (@($existingItems | Where-Object {
+                            -not ($_.PSIsContainer -and ($_.Name -like '.backup-*' -or $_.Name -like '.stage-*' -or $_.Name -eq 'logs'))
+                        }).Count -eq 0)
+                if (-not ($isLegacy -or $onlyOurLeftovers)) { throw "目标目录非空且不是 w11cat 安装目录，拒绝覆盖：$InstallDir" }
+                & $cleanupTx
             }
         }
     } else {
@@ -158,13 +172,35 @@ try {
     # ---------- 5. 部署文件（事务性替换） ----------
     Step 5 '部署文件（事务性替换，失败自动回滚）'
     $stopped = 0
-    foreach ($p in @(Get-Process -Name 'w11cat-watch' -ErrorAction SilentlyContinue)) {
+    $watchExeForStop = Join-Path $InstallDir 'w11cat-watch.exe'
+    foreach ($wp in @(Get-CimInstance Win32_Process -Filter "Name='w11cat-watch.exe'" -ErrorAction SilentlyContinue)) {
         try {
-            if ($p.Path -and ((Resolve-SafeLocalPath -Path $p.Path) -ieq (Join-Path $InstallDir 'w11cat-watch.exe'))) {
-                Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            $wx = [string]$wp.ExecutablePath
+            $ours = $false
+            if ($wx) {
+                $safeWx = Resolve-SafeLocalPath -Path $wx
+                if ($safeWx -and ($safeWx -ieq $watchExeForStop)) { $ours = $true }
+            } elseif ($wp.CommandLine -and ([string]$wp.CommandLine).IndexOf($InstallDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                $ours = $true
+            } else {
+                # Path not readable (e.g. watcher started from an elevated context).
+                # w11cat-watch.exe holds a machine-wide single-instance mutex, so a
+                # leftover instance would block the new one; it is our own process name.
+                $ours = $true
+            }
+            if ($ours) {
+                Stop-Process -Id ([int]$wp.ProcessId) -Force -ErrorAction SilentlyContinue
                 $stopped++
             }
         } catch {}
+    }
+    if ($stopped -gt 0) {
+        for ($wi = 0; $wi -lt 25; $wi++) {
+            if (@(Get-CimInstance Win32_Process -Filter "Name='w11cat-watch.exe'" -ErrorAction SilentlyContinue).Count -eq 0) { break }
+            Start-Sleep -Milliseconds 120
+        }
+        $still = @(Get-CimInstance Win32_Process -Filter "Name='w11cat-watch.exe'" -ErrorAction SilentlyContinue).Count
+        if ($still -gt 0) { Warn ("仍有 " + $still + " 个 w11cat-watch.exe 未能结束（可能权限不足），新注入器可能无法启动；请以管理员身份重跑安装") }
     }
     $watcherCmd = Join-Path $InstallDir 'watch.ps1'
     $legacyProcs = Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
@@ -249,6 +285,10 @@ try {
         }
         if ($aclProblems.Count -gt 0) { throw ("部署文件 ACL 检查失败：" + ($aclProblems -join '; ')) }
         Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+        foreach ($ob in @(Get-ChildItem -LiteralPath $InstallDir -Force -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -like '.backup-*' -or $_.Name -like '.stage-*' })) {
+            try { Remove-Item -LiteralPath $ob.FullName -Recurse -Force -ErrorAction Stop } catch {}
+        }
         Ok ("主程序：" + (Join-Path $InstallDir 'w11cat.dll'))
         Ok ("跟随注入器：" + (Join-Path $InstallDir 'w11cat-watch.exe') + "（无窗口）")
         Write-InstallLog -Dir $installLogDir -Message ("deployed version=" + $version + " dllSha=" + $expectedDll)
@@ -260,41 +300,88 @@ try {
     Step 6 '注册登录自启（永久常驻）'
     $targetDll = Join-Path $InstallDir 'w11cat.dll'
     $watchExe = Join-Path $InstallDir 'w11cat-watch.exe'
+    $isAdmin = $false
+    try { $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) } catch {}
+    $lnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'w11cat.lnk'
+    $taskOk = $false
+    $taskPointsHere = $false
     if ($existingTask) {
-        try { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue } catch {}
+        try {
+            $act0 = @($existingTask.Actions) | Select-Object -First 1
+            if ($act0 -and $act0.Execute -and ([string]$act0.Execute -ieq $watchExe) -and ([string]$act0.Arguments).IndexOf($targetDll, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $taskPointsHere = $true }
+        } catch {}
     }
-    $action = New-ScheduledTaskAction -Execute $watchExe -Argument ("--dll `"$targetDll`"") -WorkingDirectory $InstallDir
-    $triggerLogon = New-ScheduledTaskTrigger -AtLogOn
-    $triggerLogon.Delay = 'PT45S'
-    $triggers = @($triggerLogon)
-    try {
-        $daily = New-ScheduledTaskTrigger -Daily -At (Get-Date).Date
-        $daily.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 3) -RepetitionDuration (New-TimeSpan -Days 1)).Repetition
-        $triggers += $daily
-    } catch {
-        Warn ("周期自检触发器设置失败（不影响登录自启）：" + $_.Exception.Message)
+    if ($existingTask -and $taskPointsHere -and (-not $isAdmin)) {
+        # Non-elevated session cannot modify the task; the existing owned task already
+        # points at this installation, so keep it instead of creating a duplicate launcher.
+        Ok ("既有计划任务已指向本安装，保留不变（当前为非管理员会话，无需重建）：" + $taskName)
+        $taskOk = $true
+        Write-InstallLog -Dir $installLogDir -Message ("task kept (non-elevated) action=" + $watchExe)
+    } else {
+        if ($existingTask) {
+            try { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop }
+            catch { Warn ("无法移除旧计划任务：" + $_.Exception.Message) }
+        }
+        $action = New-ScheduledTaskAction -Execute $watchExe -Argument ("--dll `"$targetDll`"") -WorkingDirectory $InstallDir
+        $triggerLogon = New-ScheduledTaskTrigger -AtLogOn
+        $triggerLogon.Delay = 'PT45S'
+        $triggers = @($triggerLogon)
+        try {
+            $daily = New-ScheduledTaskTrigger -Daily -At (Get-Date).Date
+            $daily.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 3) -RepetitionDuration (New-TimeSpan -Days 1)).Repetition
+            $triggers += $daily
+        } catch {
+            Warn ("周期自检触发器设置失败（不影响登录自启）：" + $_.Exception.Message)
+        }
+        $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+        try {
+            Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $triggers -Settings $set -Description 'w11cat：开始菜单分类管理（跟随注入）[w11cat-managed]' -Force | Out-Null
+            Ok ("计划任务已注册：" + $taskName + "（登录 45 秒后自启，每 3 分钟自检复活，开始菜单重启后自动补注入）")
+            Write-InstallLog -Dir $installLogDir -Message ("task registered action=" + $watchExe)
+            $taskOk = $true
+        } catch {
+            Warn ("计划任务注册失败（" + $_.Exception.Message + "）；改用启动目录快捷方式（直接启动 w11cat-watch.exe，不经过 PowerShell）")
+        }
     }
-    $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
-    try {
-        Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $triggers -Settings $set -Description 'w11cat：开始菜单分类管理（跟随注入）[w11cat-managed]' -Force | Out-Null
-        Ok ("计划任务已注册：" + $taskName + "（登录 45 秒后自启，每 3 分钟自检复活，开始菜单重启后自动补注入）")
-        Write-InstallLog -Dir $installLogDir -Message ("task registered action=" + $watchExe)
-    } catch {
-        Warn ("计划任务注册失败：" + $_.Exception.Message + "，改用启动目录快捷方式")
-        $lnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'w11cat.lnk'
-        $ws = New-Object -ComObject WScript.Shell
-        $s = $ws.CreateShortcut($lnk)
-        $s.TargetPath = 'powershell.exe'
-        $s.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$InstallDir\watch.ps1`" -DllPath `"$targetDll`""
-        $s.WorkingDirectory = $InstallDir
-        $s.Save()
-        Ok ("已创建启动快捷方式：" + $lnk)
+    if ($taskOk) {
+        # Remove a leftover w11cat startup shortcut from earlier versions/fallbacks to avoid double launchers.
+        if (Test-Path -LiteralPath $lnk) {
+            try {
+                $ws = New-Object -ComObject WScript.Shell
+                $s = $ws.CreateShortcut($lnk)
+                $t = [string]$s.TargetPath; $a = [string]$s.Arguments
+                $ownedLnk = ($t -match '(?i)w11cat') -or (($t -match '(?i)powershell') -and ($a -match [regex]::Escape($InstallDir)))
+                if ($ownedLnk) { Remove-Item -LiteralPath $lnk -Force -ErrorAction SilentlyContinue; Ok '已清理旧的启动目录快捷方式（计划任务已接管自启）' }
+            } catch {}
+        }
+    } else {
+        try {
+            $ws = New-Object -ComObject WScript.Shell
+            $s = $ws.CreateShortcut($lnk)
+            $s.TargetPath = $watchExe
+            $s.Arguments = '--dll "' + $targetDll + '"'
+            $s.WorkingDirectory = $InstallDir
+            $s.Description = 'w11cat 跟随注入器'
+            $s.WindowStyle = 7
+            $s.Save()
+            Ok ("已创建启动快捷方式（直接运行无窗口注入器）：" + $lnk)
+            Write-InstallLog -Dir $installLogDir -Message ("startup shortcut action=" + $watchExe)
+        } catch {
+            Warn ("创建启动快捷方式失败：" + $_.Exception.Message + "；下次登录后需手动运行 " + $watchExe)
+        }
     }
 
     # ---------- 7. 立即启动并注入 ----------
     Step 7 '立即启动并注入'
     Start-Process -FilePath $watchExe -ArgumentList ('--dll "' + $targetDll + '"') -WindowStyle Hidden
-    Start-Sleep -Milliseconds 900
+    Start-Sleep -Milliseconds 1200
+    $watchAlive = $false
+    foreach ($wp2 in @(Get-CimInstance Win32_Process -Filter "Name='w11cat-watch.exe'" -ErrorAction SilentlyContinue)) {
+        try {
+            if ($wp2.ExecutablePath -and ((Resolve-SafeLocalPath -Path ([string]$wp2.ExecutablePath)) -ieq $watchExe)) { $watchAlive = $true }
+        } catch {}
+    }
+    if (-not $watchAlive) { Warn '注入器进程未检测到（可能被安全软件拦截或已有旧实例）；请查看 watch.log' }
     $injected = 0
     foreach ($h in @(Get-Process -Name 'StartMenuExperienceHost' -ErrorAction SilentlyContinue)) {
         try { if ([bool]($h.Modules | Where-Object { $_.ModuleName -eq 'w11cat.dll' })) { $injected++ } } catch {}

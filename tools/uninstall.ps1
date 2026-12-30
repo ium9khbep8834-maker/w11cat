@@ -141,6 +141,14 @@ if ($del) {
 
 # ---------- 5. 删除程序文件（身份校验后只删本程序文件） ----------
 Step 5 '删除程序文件'
+# 5a. 先审查安装事务：卸载不得销毁未完成升级/回滚所需的唯一备份。
+#     Committed 需复核已部署文件与事务记录 newSha 一致；未完成事务先回滚；
+#     回滚失败 / 状态不可读 / 部署状态不一致 => 保留全部文件与备份并跳过程序文件删除。
+$txnGuard = Invoke-W11CatUninstallTxnGuard -InstallDir $InstallDir
+foreach ($a in @($txnGuard.Actions)) { Ok ("安装事务：" + $a); ULog ("txn guard: " + $a) }
+foreach ($tw in @($txnGuard.Warnings)) { Warn ("安装事务：" + $tw); ULog ("txn guard warning: " + $tw) }
+$txnBlocked = -not $txnGuard.Ok
+if ($txnBlocked) { foreach ($te in @($txnGuard.Errors)) { Warn ("安装事务未能确认或恢复：" + $te); ULog ("txn guard FAILED: " + $te) } }
 $owned = Test-InstallDirOwned -InstallDir $InstallDir
 if (-not $owned) {
     $legacyOwned = (Test-Path -LiteralPath (Join-Path $InstallDir 'w11cat.dll')) -and
@@ -149,7 +157,10 @@ if (-not $owned) {
     $owned = $legacyOwned
 }
 if (Test-Path -LiteralPath $InstallDir) {
-    if (-not $owned) {
+    if ($txnBlocked) {
+        Warn '安装事务状态无法确认或回滚失败：为保护唯一备份，已跳过程序文件删除，安装目录与备份保持原样'
+        ULog 'skipped file deletion due to unresolved transaction state'
+    } elseif (-not $owned) {
         Warn '安装目录缺少 w11cat 身份标记且不是已知旧版布局，已拒绝删除该目录'
         ULog 'refused to delete directory without ownership marker'
     } else {
@@ -173,14 +184,10 @@ if (Test-Path -LiteralPath $InstallDir) {
         if (Test-Path -LiteralPath $logsDir -PathType Container) {
             try { if (@(Get-ChildItem -LiteralPath $logsDir -Force -ErrorAction SilentlyContinue).Count -eq 0) { Remove-Item -LiteralPath $logsDir -Force -ErrorAction SilentlyContinue } } catch {}
         }
-        # 事务目录属于本安装（位于已通过身份校验的目录内）：一并清理
-        $txnDir = Join-Path $InstallDir '.txn'
-        if (Test-Path -LiteralPath $txnDir -PathType Container) {
-            try { Remove-Item -LiteralPath $txnDir -Recurse -Force -ErrorAction Stop; ULog 'removed own txn dir' } catch { Warn '事务目录未能完全清理，已保留'; ULog 'txn dir removal incomplete' }
-        }
-        # 旧版遗留的 .backup-* / .stage-*：只删除确属 w11cat 的残留，未知归属保留
+        # 事务目录（.txn）已在 5a 由事务守卫按状态逐项校验/回滚/清理，这里不再无条件删除。
+        # 旧版遗留的 .backup-* / .stage-*：仅当归属被证明（自洽快照或与当前安装可信哈希一致）才删除，否则保留
         foreach ($d in @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.PSIsContainer -and ($_.Name -like '.stage-*' -or $_.Name -like '.backup-*') })) {
-            if (-not (Test-W11CatOwnedResidueDir -Dir $d.FullName)) { Warn ("保留无法确认归属的目录：" + $d.Name); continue }
+            if (-not (Test-W11CatOwnedResidueDir -Dir $d.FullName -InstallDir $InstallDir)) { Warn ("保留归属未确认的目录：" + $d.Name); ULog ("kept unproven residue: " + $d.Name); continue }
             try { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop } catch { Warn ("旧备份目录被占用，已保留：" + $d.Name) }
         }
         if (Test-Path -LiteralPath $InstallDir -PathType Container) {
@@ -198,6 +205,14 @@ if (Test-Path -LiteralPath $InstallDir) {
 
 Line ''
 Rule 'DarkCyan'
+if ($txnBlocked) {
+    Warn '卸载未完全完成：安装事务状态未能确认或回滚失败，文件与备份已保留（详见上方与卸载日志）'
+    Rule 'DarkCyan'
+    Line ("  卸载日志：" + $uninstallLog) 'Gray'
+    Line ''
+    ULog 'uninstall aborted: unresolved transaction state, files kept'
+    exit 1
+}
 Line '  卸载完成，开始菜单已恢复原生' $C_OK
 Rule 'DarkCyan'
 Line '  按 Win 打开开始菜单即可确认（不再有自定义右键菜单）' 'Gray'

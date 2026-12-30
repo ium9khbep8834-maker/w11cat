@@ -109,7 +109,7 @@ try {
                     $okItem = $false
                     if ($it.PSIsContainer) {
                         if ($it.Name -eq 'logs' -or $it.Name -eq '.txn') { $okItem = $true }
-                        elseif ($it.Name -like '.backup-*' -or $it.Name -like '.stage-*') { $okItem = (Test-W11CatOwnedResidueDir -Dir $it.FullName) }
+                        elseif ($it.Name -like '.backup-*' -or $it.Name -like '.stage-*') { $okItem = (Test-W11CatOwnedResidueDir -Dir $it.FullName -InstallDir $InstallDir) }
                     }
                     if (-not $okItem) { $onlyOwnResidue = $false; break }
                 }
@@ -175,6 +175,12 @@ try {
         Write-InstallLog -Dir $installLogDir -Message ("stopped watcher pid=" + $s.Pid + " evidence=" + $s.Evidence)
     }
     foreach ($f in @($wStop.Failed)) { Warn ("结束 watcher 失败：" + $f); Write-InstallLog -Dir $installLogDir -Message ("stop watcher failed: " + $f) }
+    if (@($wStop.Failed).Count -gt 0) {
+        # 本安装的 watcher 在超时内仍未确认退出：停止文件部署，避免在旧注入器仍运行时替换其文件
+        $msg = "本安装的 watcher 未能确认退出，已停止文件部署（不会在旧注入器仍运行时替换文件）：" + (@($wStop.Failed) -join '；')
+        Write-InstallLog -Dir $installLogDir -Message ("install ABORTED: watcher stop failed: " + (@($wStop.Failed) -join ' | '))
+        throw $msg
+    }
     foreach ($u in @($wStop.Unknown)) {
         Warn ("发现无法确认归属的 w11cat-watch 进程（pid=" + $u.Pid + "），已保留不结束")
         Write-InstallLog -Dir $installLogDir -Message ("kept unconfirmed w11cat-watch pid=" + $u.Pid + " reason=" + $u.Reason)
@@ -350,6 +356,8 @@ try {
     }
 
     # ---------- 7. 立即启动并确认注入器 + 注入结果 ----------
+    # 注：watch.state 仅用于确认“本次安装对应的注入器进程已启动”这一诊断目的；
+    #     DLL 完整性仍由部署前清单哈希 + watcher 内嵌 expected_dll_hash 校验，不依赖状态文件。
     Step 7 '立即启动并注入'
     $started = $null
     try { $started = Start-Process -FilePath $watchExe -ArgumentList ('--dll "' + $targetDll + '"') -WindowStyle Hidden -PassThru }

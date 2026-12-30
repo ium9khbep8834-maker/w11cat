@@ -459,6 +459,13 @@ static void TestCryptoAndPolicy() {
     CHECK(w11policy::DecidePendingCleanup(WAIT_TIMEOUT, true) == PendingCleanupAction::DropProcessGone, "cleanup: WAIT_TIMEOUT + process gone -> drop record");
     CHECK(w11policy::ShouldRetainAfterWait(WAIT_TIMEOUT) && w11policy::ShouldRetainAfterWait(WAIT_FAILED) && !w11policy::ShouldRetainAfterWait(WAIT_OBJECT_0), "inject wait retains pending on timeout/failure");
 
+    using w11policy::WatcherStartup;
+    CHECK(w11policy::DecideWatcherStartup(nullptr, 0) == WatcherStartup::ExitMutexError, "watcher mutex: NULL handle -> error exit");
+    CHECK(w11policy::DecideWatcherStartup(nullptr, ERROR_ACCESS_DENIED) == WatcherStartup::ExitMutexError, "watcher mutex: NULL handle with last error -> error exit");
+    CHECK(w11policy::DecideWatcherStartup((void*)1, ERROR_ALREADY_EXISTS) == WatcherStartup::ExitAlreadyRunning, "watcher mutex: existing mutex -> normal exit");
+    CHECK(w11policy::DecideWatcherStartup((void*)1, 0) == WatcherStartup::Run, "watcher mutex: created -> run");
+    CHECK(w11policy::DecideWatcherStartup((void*)1, ERROR_ACCESS_DENIED) == WatcherStartup::Run, "watcher mutex: created with stale last-error cleared -> run");
+
     CHECK(wcslen(w11rva::kSupportedStartMenuVersion) > 0, "rva supported version set");
     CHECK(w11rva::RVA_GET_DISPLAYNAME == 0x054460 && w11rva::RVA_CATEGORIZED_GROUPS == 0x2D4150, "rva constants match verified build");
     CHECK(w11rva::SIG_GET_DISPLAYNAME[0] == 0x40 && w11rva::SIG_CATEGORIZED_GROUPS[0] == 0x40, "rva signatures present");

@@ -21,7 +21,7 @@ function New-InstallDir([string]$name) {
 function New-OldInstall([string]$d) {
     $files = @('w11cat.dll', 'w11cat-watch.exe', 'watch.ps1', 'uninstall.ps1', 'security-common.ps1', 'SHA256SUMS.txt', 'release.json')
     foreach ($n in $files) { [IO.File]::WriteAllText((Join-Path $d $n), ('old-' + $n), (New-Object Text.UTF8Encoding($false))) }
-    $marker = [ordered]@{ product = 'w11cat'; version = '0.9'; installDir = $d; artifacts = [ordered]@{ 'w11cat.dll' = @{ sha256 = (Get-FileSha256Hex -Path (Join-Path $d 'w11cat.dll')) } } }
+    $marker = [ordered]@{ product = 'w11cat'; version = '0.9'; installDir = $d; artifacts = [ordered]@{ 'w11cat.dll' = @{ sha256 = (Get-FileSha256Hex -Path (Join-Path $d 'w11cat.dll')) }; 'w11cat-watch.exe' = @{ sha256 = (Get-FileSha256Hex -Path (Join-Path $d 'w11cat-watch.exe')) } } }
     [IO.File]::WriteAllText((Join-Path $d 'install.json'), ($marker | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding($false)))
     return @($files + 'install.json')
 }
@@ -115,15 +115,78 @@ try {
     $d5 = New-InstallDir 'd5'
     [void](New-OldInstall $d5)
     $tx5 = New-W11CatTransaction -InstallDir $d5 -Version '1' -SourceCommit 'c'
-    $tx5.State.files = @([pscustomobject]@{ name = 'w11cat.dll'; existed = $true; preSha = 'x'; newSha = 'y' })
-    [IO.File]::WriteAllText((Join-Path (Join-Path $tx5.Dir 'old') 'w11cat.dll'), 'old-backup')
-    Set-W11CatTxPhase -TxDir $tx5.Dir -State $tx5.State -Phase 'Committed'
     $newContent = 'committed-new-content'
     [IO.File]::WriteAllText((Join-Path $d5 'w11cat.dll'), $newContent)
+    $newSha5 = Get-FileSha256Hex -Path (Join-Path $d5 'w11cat.dll')
+    $tx5.State.files = @([pscustomobject]@{ name = 'w11cat.dll'; existed = $true; preSha = 'x'; newSha = $newSha5 })
+    [IO.File]::WriteAllText((Join-Path (Join-Path $tx5.Dir 'old') 'w11cat.dll'), 'old-backup')
+    Set-W11CatTxPhase -TxDir $tx5.Dir -State $tx5.State -Phase 'Committed'
     $rec5 = Invoke-W11CatTransactionRecovery -InstallDir $d5
-    Check ($rec5.Ok) 'recovery Committed: reports ok'
-    Check (-not (Test-Path -LiteralPath $tx5.Dir)) 'recovery Committed: stale backup dir removed'
+    Check ($rec5.Ok) 'recovery Committed: verified deployed files -> reports ok'
+    Check (-not (Test-Path -LiteralPath $tx5.Dir)) 'recovery Committed: stale backup dir removed after verification'
     Check ((Get-Content -Raw (Join-Path $d5 'w11cat.dll')) -eq $newContent) 'recovery Committed: deployed file untouched'
+
+    # 5b. Committed but deployed file was tampered (current install no longer self-consistent) -> backup kept, error reported
+    $d5b = New-InstallDir 'd5b'
+    [void](New-OldInstall $d5b)
+    [IO.File]::WriteAllText((Join-Path $d5b 'w11cat.dll'), 'tampered-content')
+    $tx5b = New-W11CatTransaction -InstallDir $d5b -Version '1' -SourceCommit 'c'
+    $tx5b.State.files = @([pscustomobject]@{ name = 'w11cat.dll'; existed = $true; preSha = 'x'; newSha = ('a' * 64) })
+    [IO.File]::WriteAllText((Join-Path (Join-Path $tx5b.Dir 'old') 'w11cat.dll'), 'precious-old')
+    Set-W11CatTxPhase -TxDir $tx5b.Dir -State $tx5b.State -Phase 'Committed'
+    $rec5b = Invoke-W11CatTransactionRecovery -InstallDir $d5b
+    Check (-not $rec5b.Ok) 'recovery Committed mismatch: reports failure'
+    Check (Test-Path -LiteralPath (Join-Path (Join-Path $tx5b.Dir 'old') 'w11cat.dll')) 'recovery Committed mismatch: backup preserved'
+    Check ((@($rec5b.Errors) -join ' ') -match 'deployed hash mismatch') 'recovery Committed mismatch: reason recorded'
+
+    # 5c. Committed but deployed file missing -> backup kept, error reported
+    $d5c = New-InstallDir 'd5c'
+    [void](New-OldInstall $d5c)
+    $tx5c = New-W11CatTransaction -InstallDir $d5c -Version '1' -SourceCommit 'c'
+    $tx5c.State.files = @([pscustomobject]@{ name = 'w11cat.dll'; existed = $true; preSha = 'x'; newSha = ('b' * 64) })
+    [IO.File]::WriteAllText((Join-Path (Join-Path $tx5c.Dir 'old') 'w11cat.dll'), 'precious-old')
+    Set-W11CatTxPhase -TxDir $tx5c.Dir -State $tx5c.State -Phase 'Committed'
+    Remove-Item -LiteralPath (Join-Path $d5c 'w11cat.dll') -Force
+    $rec5c = Invoke-W11CatTransactionRecovery -InstallDir $d5c
+    Check (-not $rec5c.Ok) 'recovery Committed missing: reports failure'
+    Check (Test-Path -LiteralPath (Join-Path (Join-Path $tx5c.Dir 'old') 'w11cat.dll')) 'recovery Committed missing: backup preserved'
+    Check ((@($rec5c.Errors) -join ' ') -match 'deployed file missing') 'recovery Committed missing: reason recorded'
+
+    # 5d. Committed with no recorded files -> unconfirmable, kept
+    $d5d = New-InstallDir 'd5d'
+    [void](New-OldInstall $d5d)
+    $tx5d = New-W11CatTransaction -InstallDir $d5d -Version '1' -SourceCommit 'c'
+    [IO.File]::WriteAllText((Join-Path (Join-Path $tx5d.Dir 'old') 'w11cat.dll'), 'precious-old')
+    Set-W11CatTxPhase -TxDir $tx5d.Dir -State $tx5d.State -Phase 'Committed'
+    $rec5d = Invoke-W11CatTransactionRecovery -InstallDir $d5d
+    Check (-not $rec5d.Ok) 'recovery Committed no-records: reports failure'
+    Check (Test-Path -LiteralPath $tx5d.Dir) 'recovery Committed no-records: backup kept'
+    Check ((@($rec5d.Errors) -join ' ') -match 'no file records') 'recovery Committed no-records: reason recorded'
+
+    # 5e. Committed mismatch but the CURRENT install is proven self-consistent (marker + dll/exe hashes):
+    #     older txn was superseded by a newer verified install -> backup kept (never deleted), non-fatal
+    $d5e = New-InstallDir 'd5e'
+    [void](New-OldInstall $d5e)
+    $tx5e = New-W11CatTransaction -InstallDir $d5e -Version '1' -SourceCommit 'c'
+    $tx5e.State.files = @([pscustomobject]@{ name = 'w11cat.dll'; existed = $true; preSha = 'x'; newSha = ('d' * 64) })
+    [IO.File]::WriteAllText((Join-Path (Join-Path $tx5e.Dir 'old') 'w11cat.dll'), 'older-backup')
+    Set-W11CatTxPhase -TxDir $tx5e.Dir -State $tx5e.State -Phase 'Committed'
+    $rec5e = Invoke-W11CatTransactionRecovery -InstallDir $d5e
+    Check ($rec5e.Ok) 'recovery Committed superseded: non-fatal when current install is self-consistent'
+    Check (Test-Path -LiteralPath (Join-Path (Join-Path $tx5e.Dir 'old') 'w11cat.dll')) 'recovery Committed superseded: backup kept (not deleted)'
+    Check ((@($rec5e.Actions) -join ' ') -match 'superseded') 'recovery Committed superseded: note recorded'
+
+    # 5f. Committed mismatch in a dir with no installed marker/binaries (e.g. after uninstall with locked backup):
+    #     orphaned backup -> kept, non-fatal
+    $d5f = New-InstallDir 'd5f'
+    $tx5f = New-W11CatTransaction -InstallDir $d5f -Version '1' -SourceCommit 'c'
+    $tx5f.State.files = @([pscustomobject]@{ name = 'w11cat.dll'; existed = $true; preSha = 'x'; newSha = ('f' * 64) })
+    [IO.File]::WriteAllText((Join-Path (Join-Path $tx5f.Dir 'old') 'w11cat.dll'), 'orphan-backup')
+    Set-W11CatTxPhase -TxDir $tx5f.Dir -State $tx5f.State -Phase 'Committed'
+    $rec5f = Invoke-W11CatTransactionRecovery -InstallDir $d5f
+    Check ($rec5f.Ok) 'recovery Committed orphaned: non-fatal without installed marker/binaries'
+    Check (Test-Path -LiteralPath (Join-Path (Join-Path $tx5f.Dir 'old') 'w11cat.dll')) 'recovery Committed orphaned: backup kept'
+    Check ((@($rec5f.Actions) -join ' ') -match 'orphaned') 'recovery Committed orphaned: note recorded'
 
     # ---- 6. unreadable state must stop and preserve backups ----
     $d6 = New-InstallDir 'd6'
@@ -149,19 +212,58 @@ try {
     Check ((@($rec7.Errors) -join ' ') -match 'backup missing') 'recovery rollback-failure: names missing backup'
     Check (Test-Path -LiteralPath $tx7.Dir) 'recovery rollback-failure: transaction dir kept for retry'
 
-    # ---- 8. legacy residue: only owned dirs are removed ----
+    # ---- 8. legacy residue: ownership must be proven (snapshot or trusted hashes) ----
     $d8 = New-InstallDir 'd8'
     [void](New-OldInstall $d8)
-    $bkOwn = Join-Path $d8 '.backup-1234'; New-Item -ItemType Directory -Force -Path $bkOwn | Out-Null
-    [IO.File]::WriteAllText((Join-Path $bkOwn 'w11cat-watch.exe'), 'old-watch')
-    $bkForeign = Join-Path $d8 '.backup-foreign'; New-Item -ItemType Directory -Force -Path $bkForeign | Out-Null
+    $oldDllPath = Join-Path $d8 'w11cat.dll'
+    $goodDllBytes = [IO.File]::ReadAllBytes($oldDllPath)
+    function New-ResidueDir([string]$installDir, [string]$name) {
+        $p = Join-Path $installDir $name
+        New-Item -ItemType Directory -Force -Path $p | Out-Null
+        return $p
+    }
+    # (a) self-consistent snapshot: own install.json + matching dll hash -> owned
+    $bkSnap = New-ResidueDir $d8 '.backup-snap'
+    [IO.File]::WriteAllBytes((Join-Path $bkSnap 'w11cat.dll'), $goodDllBytes)
+    Copy-Item -LiteralPath (Join-Path $d8 'install.json') -Destination (Join-Path $bkSnap 'install.json') -Force
+    # (b) binary hash matches current install trusted hashes -> owned
+    $bkTrusted = New-ResidueDir $d8 '.backup-trusted'
+    [IO.File]::WriteAllBytes((Join-Path $bkTrusted 'w11cat.dll'), $goodDllBytes)
+    # (c) mixed with an unknown user file -> kept
+    $bkMixed = New-ResidueDir $d8 '.backup-mixed'
+    [IO.File]::WriteAllBytes((Join-Path $bkMixed 'w11cat.dll'), $goodDllBytes)
+    [IO.File]::WriteAllText((Join-Path $bkMixed 'notes.txt'), 'user data')
+    # (d) same file name but hash differs (not matching marker/snapshot) -> kept
+    $bkBadHash = New-ResidueDir $d8 '.backup-badhash'
+    [IO.File]::WriteAllText((Join-Path $bkBadHash 'w11cat.dll'), 'same-name-different-content')
+    Copy-Item -LiteralPath (Join-Path $d8 'install.json') -Destination (Join-Path $bkBadHash 'install.json') -Force
+    # (e) abnormal subdirectory -> kept
+    $bkSub = New-ResidueDir $d8 '.backup-sub'
+    New-Item -ItemType Directory -Force -Path (Join-Path $bkSub 'nested') | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path (Join-Path $bkSub 'nested') 'w11cat.dll'), $goodDllBytes)
+    # (f) foreign dir -> kept
+    $bkForeign = New-ResidueDir $d8 '.backup-foreign'
     [IO.File]::WriteAllText((Join-Path $bkForeign 'notes.txt'), 'user data')
-    Check (Test-W11CatOwnedResidueDir -Dir $bkOwn) 'residue: own backup recognised'
-    Check (-not (Test-W11CatOwnedResidueDir -Dir $bkForeign)) 'residue: foreign dir rejected'
+    # (g) only script files (no verifiable marker or binary hash) -> unprovable, kept
+    $bkScripts = New-ResidueDir $d8 '.backup-scripts'
+    [IO.File]::WriteAllText((Join-Path $bkScripts 'watch.ps1'), 'old-script')
+    [IO.File]::WriteAllText((Join-Path $bkScripts 'uninstall.ps1'), 'old-script')
+    Check (Test-W11CatOwnedResidueDir -Dir $bkSnap -InstallDir $d8) 'residue: self-consistent snapshot recognised (marker + matching hash)'
+    Check (Test-W11CatOwnedResidueDir -Dir $bkTrusted -InstallDir $d8) 'residue: binary hash matching trusted install hashes recognised'
+    Check (-not (Test-W11CatOwnedResidueDir -Dir $bkMixed -InstallDir $d8)) 'residue: unknown file mixed in rejected'
+    Check (-not (Test-W11CatOwnedResidueDir -Dir $bkBadHash -InstallDir $d8)) 'residue: same-name file with wrong hash rejected'
+    Check (-not (Test-W11CatOwnedResidueDir -Dir $bkSub -InstallDir $d8)) 'residue: abnormal subdirectory rejected'
+    Check (-not (Test-W11CatOwnedResidueDir -Dir $bkForeign -InstallDir $d8)) 'residue: foreign dir rejected'
+    Check (-not (Test-W11CatOwnedResidueDir -Dir $bkScripts -InstallDir $d8)) 'residue: scripts without provable hashes rejected'
+    Check (-not (Test-W11CatOwnedResidueDir -Dir $bkTrusted -InstallDir (New-InstallDir 'd8other'))) 'residue: dir outside given install dir rejected'
     $rr = Remove-W11CatLegacyResidue -InstallDir $d8
-    Check (-not (Test-Path -LiteralPath $bkOwn)) 'residue: own leftover removed after commit'
+    Check (-not (Test-Path -LiteralPath $bkSnap)) 'residue: proven snapshot leftover removed after commit'
+    Check (-not (Test-Path -LiteralPath $bkTrusted)) 'residue: hash-verified leftover removed after commit'
+    Check (Test-Path -LiteralPath (Join-Path $bkMixed 'notes.txt')) 'residue: mixed dir left untouched'
+    Check (Test-Path -LiteralPath (Join-Path $bkBadHash 'w11cat.dll')) 'residue: wrong-hash dir left untouched'
+    Check (Test-Path -LiteralPath (Join-Path $bkSub 'nested')) 'residue: subdir dir left untouched'
     Check (Test-Path -LiteralPath (Join-Path $bkForeign 'notes.txt')) 'residue: foreign dir untouched'
-    Check (@($rr.Kept).Count -eq 1) 'residue: kept dir reported'
+    Check (@($rr.Removed).Count -eq 2 -and @($rr.Kept).Count -eq 5) 'residue: removal/keep counts reported correctly'
 
     # ---- 9. watcher identity + status file (real watcher binary, isolated temp install) ----
     $wSrc = Join-Path $root 'dist\w11cat-watch.exe'
@@ -187,13 +289,140 @@ try {
         $info10 = Get-W11CatWatcherInfo -InstallDir $w10
         Check (@($info10.Confirmed | Where-Object { $_.Pid -eq [int]$watcherProc.Id }).Count -eq 0) 'watcher identity: other install dir does not claim this process'
         Check (@($info10.Unknown | Where-Object { $_.Pid -eq [int]$watcherProc.Id }).Count -eq 1) 'watcher identity: foreign-process view is unknown, not confirmed'
+        $stopWrong = Stop-W11CatWatchers -InstallDir $w10
+        Check (@($stopWrong.Stopped).Count -eq 0) 'watcher identity: wrong install dir stops nothing'
+        Check ([bool](Get-Process -Id $watcherProc.Id -ErrorAction SilentlyContinue)) 'watcher identity: process survives stop from wrong install dir'
+        # duplicate watcher start in the same dir: mutex already exists -> exits 0, state pid unchanged
+        $dup = Start-Process -FilePath $w9exe -ArgumentList @('--dll', $w9dll) -WindowStyle Hidden -PassThru
+        $dupExited = $dup.WaitForExit(5000)
+        Check ($dupExited -and ($dup.ExitCode -eq 0)) 'watcher mutex: second instance in same dir exits normally (code 0)'
+        $stAfterDup = Read-W11CatKeyValueFile -Path (Join-Path $w9 'watch.state')
+        Check ($stAfterDup -and ($stAfterDup['pid'] -eq [string]$watcherProc.Id)) 'watcher mutex: state pid unchanged by duplicate instance'
+        # stop-failure simulation: stop action does nothing, short timeout -> Failed, process stays alive
+        $stopFail = Stop-W11CatWatchers -InstallDir $w9 -TimeoutMs 300 -StopAction { param($id) }
+        Check (@($stopFail.Failed | Where-Object { $_ -like ([string]$watcherProc.Id + ':*still alive*') }).Count -eq 1) 'watcher stop: still alive at timeout reported as Failed'
+        Check ([bool](Get-Process -Id $watcherProc.Id -ErrorAction SilentlyContinue)) 'watcher stop: process still alive after failed stop'
+        # PID reuse guard: same pid with a different creation time or exe path is NOT our process
+        $cim9 = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $watcherProc.Id)
+        $creation9 = $cim9.CreationDate.ToUniversalTime()
+        Check ((Test-W11CatProcessInstance -ProcessId ([int]$watcherProc.Id) -CreationUtc $creation9 -ExpectedExe $w9exe) -eq 'same') 'watcher identity: same pid + creation time + path -> same'
+        Check ((Test-W11CatProcessInstance -ProcessId ([int]$watcherProc.Id) -CreationUtc $creation9.AddSeconds(-30) -ExpectedExe $w9exe) -eq 'reused') 'watcher identity: same pid with different creation time -> reused (not stopped)'
+        Check ((Test-W11CatProcessInstance -ProcessId ([int]$watcherProc.Id) -CreationUtc $creation9 -ExpectedExe (Join-Path $w10 'w11cat-watch.exe')) -eq 'reused') 'watcher identity: same pid with different exe path -> reused (not stopped)'
         $stop9 = Stop-W11CatWatchers -InstallDir $w9
-        Check (@($stop9.Stopped | Where-Object { $_.Pid -eq [int]$watcherProc.Id }).Count -eq 1) 'watcher identity: confirmed process stopped'
-        Check (-not (Get-Process -Id $watcherProc.Id -ErrorAction SilentlyContinue)) 'watcher identity: process gone after stop'
+        Check (@($stop9.Stopped | Where-Object { $_.Pid -eq [int]$watcherProc.Id }).Count -eq 1) 'watcher stop: confirmed process stopped'
+        Check (-not (Get-Process -Id $watcherProc.Id -ErrorAction SilentlyContinue)) 'watcher stop: process gone after stop'
         $watcherProc = $null
+
+        # ---- 10. state file write failure: previous state preserved, watcher keeps running ----
+        $w11 = New-InstallDir 'w11'
+        $w11exe = Join-Path $w11 'w11cat-watch.exe'
+        $w11dll = Join-Path $w11 'w11cat.dll'
+        Copy-Item -LiteralPath $wSrc -Destination $w11exe -Force
+        Copy-Item -LiteralPath $dSrc -Destination $w11dll -Force
+        $oldStateText = "version=1`npid=424242`n"
+        [IO.File]::WriteAllText((Join-Path $w11 'watch.state'), $oldStateText, (New-Object Text.UTF8Encoding($false)))
+        # A directory named watch.state.tmp blocks temp-file creation, forcing the state write to fail.
+        New-Item -ItemType Directory -Force -Path (Join-Path $w11 'watch.state.tmp') | Out-Null
+        $proc11 = Start-Process -FilePath $w11exe -ArgumentList @('--dll', $w11dll) -WindowStyle Hidden -PassThru
+        try {
+            Start-Sleep -Milliseconds 1500
+            Check ([bool](Get-Process -Id $proc11.Id -ErrorAction SilentlyContinue)) 'state write failure: watcher keeps running'
+            $stateAfter = [IO.File]::ReadAllText((Join-Path $w11 'watch.state'))
+            Check ($stateAfter -eq $oldStateText) 'state write failure: previous state file preserved (not deleted first)'
+            $logPath = Join-Path $env:LOCALAPPDATA 'w11cat\logs\watch.log'
+            if (Test-Path -LiteralPath $logPath) {
+                $tail = Get-Content -LiteralPath $logPath -Tail 40 -ErrorAction SilentlyContinue | Out-String
+                Check ($tail -match 'state write FAILED') 'state write failure: failure is logged'
+            } else {
+                Check $false 'state write failure: watch.log present for failure log check'
+            }
+        } finally {
+            if (-not $proc11.HasExited) { Stop-Process -Id $proc11.Id -Force -ErrorAction SilentlyContinue }
+        }
     } else {
         Check $false 'watcher: dist binaries present'
     }
+
+    # ---- 11. uninstall transaction guard ----
+    $u1 = New-InstallDir 'u1'
+    [void](New-OldInstall $u1)
+    $txu1 = New-W11CatTransaction -InstallDir $u1 -Version '1' -SourceCommit 'c'
+    $uNew = Join-Path $u1 'w11cat.dll'; [IO.File]::WriteAllText($uNew, 'deployed-v2')
+    $uNewSha = Get-FileSha256Hex -Path $uNew
+    $txu1.State.files = @([pscustomobject]@{ name = 'w11cat.dll'; existed = $true; preSha = 'old'; newSha = $uNewSha })
+    [IO.File]::WriteAllText((Join-Path (Join-Path $txu1.Dir 'old') 'w11cat.dll'), 'old-dll')
+    Set-W11CatTxPhase -TxDir $txu1.Dir -State $txu1.State -Phase 'Committed'
+    $g1 = Invoke-W11CatUninstallTxnGuard -InstallDir $u1
+    Check ($g1.Ok) 'uninstall guard: committed txn with matching deployed files accepted'
+    Check (-not (Test-Path -LiteralPath $txu1.Dir)) 'uninstall guard: verified committed backup cleaned'
+    Check (Test-Path -LiteralPath $uNew) 'uninstall guard: deployed file untouched by guard'
+
+    $u2 = New-InstallDir 'u2'
+    [void](New-OldInstall $u2)
+    [IO.File]::WriteAllText((Join-Path $u2 'w11cat.dll'), 'tampered-content')
+    $txu2 = New-W11CatTransaction -InstallDir $u2 -Version '1' -SourceCommit 'c'
+    $txu2.State.files = @([pscustomobject]@{ name = 'w11cat.dll'; existed = $true; preSha = 'old'; newSha = ('a' * 64) })
+    [IO.File]::WriteAllText((Join-Path (Join-Path $txu2.Dir 'old') 'w11cat.dll'), 'only-backup')
+    Set-W11CatTxPhase -TxDir $txu2.Dir -State $txu2.State -Phase 'Committed'
+    $g2 = Invoke-W11CatUninstallTxnGuard -InstallDir $u2
+    Check (-not $g2.Ok) 'uninstall guard: committed txn with hash mismatch rejected'
+    Check (Test-Path -LiteralPath (Join-Path (Join-Path $txu2.Dir 'old') 'w11cat.dll')) 'uninstall guard: backup preserved on mismatch'
+    Check ((@($g2.Errors) -join ' ') -match 'hash mismatch') 'uninstall guard: mismatch reason recorded'
+
+    $u3 = New-InstallDir 'u3'
+    [void](New-OldInstall $u3)
+    $oldSha3 = Get-FileSha256Hex -Path (Join-Path $u3 'w11cat.dll')
+    $txu3 = New-W11CatTransaction -InstallDir $u3 -Version '1' -SourceCommit 'c'
+    $newSrc3 = Join-Path $tmp 'u3new.dll'; [IO.File]::WriteAllText($newSrc3, 'new-v2')
+    $txu3.State.files = @([pscustomobject]@{ name = 'w11cat.dll'; existed = $true; preSha = $oldSha3; newSha = (Get-FileSha256Hex -Path $newSrc3) })
+    Set-W11CatTxPhase -TxDir $txu3.Dir -State $txu3.State -Phase 'Deploying'
+    Move-Item -LiteralPath (Join-Path $u3 'w11cat.dll') -Destination (Join-Path (Join-Path $txu3.Dir 'old') 'w11cat.dll') -Force
+    Copy-Item -LiteralPath $newSrc3 -Destination (Join-Path $u3 'w11cat.dll') -Force
+    $g3 = Invoke-W11CatUninstallTxnGuard -InstallDir $u3
+    Check ($g3.Ok) 'uninstall guard: incomplete txn rolled back successfully'
+    Check ((Get-FileSha256Hex -Path (Join-Path $u3 'w11cat.dll')) -eq $oldSha3) 'uninstall guard: old file restored before deletion would proceed'
+    Check (-not (Test-Path -LiteralPath $txu3.Dir)) 'uninstall guard: rolled back txn dir cleaned'
+
+    $u4 = New-InstallDir 'u4'
+    [void](New-OldInstall $u4)
+    $txu4 = New-W11CatTransaction -InstallDir $u4 -Version '1' -SourceCommit 'c'
+    $txu4.State.files = @([pscustomobject]@{ name = 'w11cat.dll'; existed = $true; preSha = ('b' * 64); newSha = ('c' * 64) })
+    Set-W11CatTxPhase -TxDir $txu4.Dir -State $txu4.State -Phase 'Deploying'
+    Remove-Item -LiteralPath (Join-Path $u4 'w11cat.dll') -Force
+    $g4 = Invoke-W11CatUninstallTxnGuard -InstallDir $u4
+    Check (-not $g4.Ok) 'uninstall guard: rollback failure rejected'
+    Check (Test-Path -LiteralPath $txu4.Dir) 'uninstall guard: txn dir kept on rollback failure'
+    Check ((@($g4.Errors) -join ' ') -match 'backup missing') 'uninstall guard: rollback failure reason recorded'
+
+    $u5 = New-InstallDir 'u5'
+    [void](New-OldInstall $u5)
+    $bad5 = Join-Path (Join-Path $u5 '.txn') 'bad'; New-Item -ItemType Directory -Force -Path (Join-Path $bad5 'old') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $bad5 'state.json'), 'not json')
+    [IO.File]::WriteAllText((Join-Path (Join-Path $bad5 'old') 'w11cat.dll'), 'keep-me')
+    $g5 = Invoke-W11CatUninstallTxnGuard -InstallDir $u5
+    Check (-not $g5.Ok) 'uninstall guard: corrupt state rejected'
+    Check (Test-Path -LiteralPath (Join-Path (Join-Path $bad5 'old') 'w11cat.dll')) 'uninstall guard: corrupt txn backup preserved'
+
+    $u6 = New-InstallDir 'u6'
+    [void](New-OldInstall $u6)
+    $txu6 = New-W11CatTransaction -InstallDir $u6 -Version '1' -SourceCommit 'c'
+    $txu6.State.files = @([pscustomobject]@{ name = 'w11cat.dll'; existed = $true; preSha = 'x'; newSha = ('e' * 64) })
+    [IO.File]::WriteAllText((Join-Path (Join-Path $txu6.Dir 'old') 'w11cat.dll'), 'older-backup')
+    Set-W11CatTxPhase -TxDir $txu6.Dir -State $txu6.State -Phase 'Committed'
+    $g6 = Invoke-W11CatUninstallTxnGuard -InstallDir $u6
+    Check ($g6.Ok) 'uninstall guard: superseded committed txn non-fatal on self-consistent install'
+    Check (Test-Path -LiteralPath (Join-Path (Join-Path $txu6.Dir 'old') 'w11cat.dll')) 'uninstall guard: superseded backup kept'
+    Check ((@($g6.Warnings) -join ' ') -match 'superseded') 'uninstall guard: superseded backup reported as warning'
+
+    $u7 = New-InstallDir 'u7'
+    $txu7 = New-W11CatTransaction -InstallDir $u7 -Version '1' -SourceCommit 'c'
+    $txu7.State.files = @([pscustomobject]@{ name = 'w11cat.dll'; existed = $true; preSha = 'x'; newSha = ('1' * 64) })
+    [IO.File]::WriteAllText((Join-Path (Join-Path $txu7.Dir 'old') 'w11cat.dll'), 'orphan-backup')
+    Set-W11CatTxPhase -TxDir $txu7.Dir -State $txu7.State -Phase 'Committed'
+    $g7 = Invoke-W11CatUninstallTxnGuard -InstallDir $u7
+    Check ($g7.Ok) 'uninstall guard: orphaned committed txn non-fatal without installed state'
+    Check (Test-Path -LiteralPath (Join-Path (Join-Path $txu7.Dir 'old') 'w11cat.dll')) 'uninstall guard: orphaned backup kept'
+    Check ((@($g7.Warnings) -join ' ') -match 'orphaned') 'uninstall guard: orphaned backup reported as warning'
 
     Write-Output ("INSTALL_TESTS pass=" + $script:pass + " fail=" + $script:fail)
 } finally {

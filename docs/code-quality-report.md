@@ -126,6 +126,13 @@ watcher（`w11cat-watch.exe`）：`watch/w11cat_watch.cpp` + `sha256.h`、`injec
 - 非管理员会话无法删除登录计划任务（Windows 权限限制），卸载提示以管理员身份重跑；安装器复用已指向本安装的任务。
 - 旧版遗留 watcher 若进程路径不可读且无 `watch.state`，按规则不结束；新版 watcher 使用按目录互斥，不受其阻塞。
 
+## 2.5 阶段 1 补充审查修复（评审后）
+
+评审提出的 7 个边界问题（卸载事务保护、watcher 停止确认、互斥体错误处理、遗留目录归属、Committed 恢复验证、状态文件写入、测试交付）的修复记录、新增测试与实机结果见 [docs/audit-stage1-supplement.md](audit-stage1-supplement.md)。
+
+- 测试计数更新：C++ 单测 245 → **250**；`tests/test_install.ps1` 40 → **97**；其余套件不变。
+- 本轮未改动的模块：AppRegistry / CategoryModel / `w11cat.cpp` / 安装下载与信任链。
+
 ## 3. 阶段 2/3：模型层接入（见后续提交）
 
 （本文件在阶段 2/3/4/5/6 完成后继续更新。）

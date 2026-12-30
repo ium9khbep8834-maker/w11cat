@@ -34,6 +34,19 @@ inline PendingCleanupAction DecidePendingCleanup(DWORD waitResult, bool processG
     return PendingCleanupAction::Retain;
 }
 
+// Startup decision for the resident watcher's single-instance mutex.
+//  - mutex handle NULL            -> the mutex could not be created: log error and exit non-zero
+//                                    (never keep running without the single-instance guarantee).
+//  - ERROR_ALREADY_EXISTS          -> another watcher of this install dir owns it: exit 0 normally.
+//  - otherwise                     -> we own the mutex: keep the handle for the process lifetime.
+enum class WatcherStartup { Run, ExitAlreadyRunning, ExitMutexError };
+
+inline WatcherStartup DecideWatcherStartup(void* mutexHandle, unsigned long lastError) {
+    if (!mutexHandle) return WatcherStartup::ExitMutexError;
+    if (lastError == ERROR_ALREADY_EXISTS) return WatcherStartup::ExitAlreadyRunning;
+    return WatcherStartup::Run;
+}
+
 // Result of a wait for a synchronously-created remote thread.
 //  - Finished:            WAIT_OBJECT_0 -> inspect exit code, verify module, free remote memory.
 //  - RetainForCleanup:    WAIT_TIMEOUT / WAIT_FAILED / unexpected -> keep a PendingCleanup record

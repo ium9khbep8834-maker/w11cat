@@ -163,8 +163,13 @@ static std::string g_dllShaForState;
 // Diagnostic status file (exe directory, same ACL as the installed binaries).
 // Written by the resident watcher itself; the installer/uninstaller combines it
 // with process name + creation time to confirm a process belongs to this install.
-static void WriteStateFile(std::wstring const& dll, DWORD injectedPid) {
-    if (g_statePath.empty()) return;
+// NOTE: this file is DIAGNOSTIC ONLY. It is never used as a substitute for DLL
+// integrity verification (which relies on the embedded expected hash + file hash).
+// Write order: temp file -> checked write/flush/close -> atomic replace. On any
+// failure the previous state file is left untouched (never deleted first) and the
+// failure is logged.
+static bool WriteStateFile(std::wstring const& dll, DWORD injectedPid) {
+    if (g_statePath.empty()) return false;
     std::string text = "version=1\n";
     text += "pid=" + std::to_string((unsigned long)GetCurrentProcessId()) + "\n";
     text += "exe=" + W2U8(FullPathOf(GetModulePath(nullptr))) + "\n";
@@ -175,13 +180,28 @@ static void WriteStateFile(std::wstring const& dll, DWORD injectedPid) {
     text += "injected_pid=" + std::to_string((unsigned long)injectedPid) + "\n";
     std::wstring tmp = g_statePath + L".tmp";
     FILE* f = nullptr;
-    if (_wfopen_s(&f, tmp.c_str(), L"wb") != 0 || !f) return;
-    fwrite(text.data(), 1, text.size(), f);
-    fclose(f);
-    if (!MoveFileExW(tmp.c_str(), g_statePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(g_statePath.c_str());
-        MoveFileExW(tmp.c_str(), g_statePath.c_str(), MOVEFILE_REPLACE_EXISTING);
+    errno_t openErr = _wfopen_s(&f, tmp.c_str(), L"wb");
+    if (openErr != 0 || !f) {
+        if (f) fclose(f);
+        LogLine(L"state write FAILED: open temp failed err=%d (previous state kept)", (int)openErr);
+        return false;
     }
+    size_t wrote = fwrite(text.data(), 1, text.size(), f);
+    bool flushOk = (fflush(f) == 0);
+    bool closeOk = (fclose(f) == 0);
+    if (wrote != text.size() || !flushOk || !closeOk) {
+        DeleteFileW(tmp.c_str());
+        LogLine(L"state write FAILED: write/flush/close error wrote=%llu/%llu flush=%d close=%d (previous state kept)",
+                (unsigned long long)wrote, (unsigned long long)text.size(), flushOk ? 1 : 0, closeOk ? 1 : 0);
+        return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), g_statePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DWORD e = GetLastError();
+        DeleteFileW(tmp.c_str());
+        LogLine(L"state write FAILED: atomic replace err=%lu (previous state kept)", e);
+        return false;
+    }
+    return true;
 }
 static std::string LowerAscii(std::string s) {
     for (char& c : s) if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');
@@ -573,14 +593,28 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
 
     std::wstring mutexName = MutexNameForDir(exeDir);
+    SetLastError(0);
     HANDLE mtx = CreateMutexW(nullptr, TRUE, mutexName.c_str());
-    if (mtx && GetLastError() == ERROR_ALREADY_EXISTS) {
-        LogLine(L"watcher already running for this install dir (%s); exit pid=%lu", mutexName.c_str(), GetCurrentProcessId());
-        return 0;
+    DWORD mtxLastError = GetLastError();
+    switch (w11policy::DecideWatcherStartup((void*)mtx, (unsigned long)mtxLastError)) {
+        case w11policy::WatcherStartup::ExitMutexError:
+            // Mutex creation failed: log and exit non-zero. Never run without the
+            // single-instance guarantee (a second copy of this install would race).
+            LogLine(L"watcher start FAILED: CreateMutexW err=%lu name=%s; exit pid=%lu", mtxLastError, mutexName.c_str(), GetCurrentProcessId());
+            return 1;
+        case w11policy::WatcherStartup::ExitAlreadyRunning:
+            LogLine(L"watcher already running for this install dir (%s); exit pid=%lu", mutexName.c_str(), GetCurrentProcessId());
+            if (mtx) CloseHandle(mtx);
+            return 0;
+        case w11policy::WatcherStartup::Run:
+        default:
+            break; // handled below; mutex stays open for the process lifetime
     }
     g_startedUtc = UtcIsoNow();
     g_dllShaForState = hashSkipped ? std::string("dev-unsafe") : expectedHash;
-    WriteStateFile(dll, 0);
+    if (!WriteStateFile(dll, 0)) {
+        LogLine(L"watcher continues without fresh state file (diagnostic only; DLL hash verification unaffected)");
+    }
 
     LogLine(L"watcher start pid=%lu dll=%s interval=%d state=%s", GetCurrentProcessId(), dll.c_str(), interval, g_statePath.c_str());
 
@@ -653,5 +687,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         }
         Sleep((DWORD)interval);
     }
+    CloseHandle(mtx);
     return 0;
 }

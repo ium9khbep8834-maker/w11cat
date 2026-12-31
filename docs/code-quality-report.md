@@ -173,3 +173,43 @@ watcher（`w11cat-watch.exe`）：`watch/w11cat_watch.cpp` + `sha256.h`、`injec
 - 同名真实应用样本在当前机器不存在，实机重名实例合并防护未覆盖（由模型测试与代码路径验证）。
 - 不完整快照的各故障分支（分类 ID 读取失败、应用集合读取失败、磁贴名称不可读等）通过代码审阅与日志路径确认，未在真实宿主上注入故障强制触发。
 - 重命名/剪枝事件的配置迁移与清理、CategoryModel 生产接入、UI/生命周期其他重复实现合并留待阶段 3+；本阶段未更新 `dist/`、`release/release.json`、README 或 Release 自动化，旧发布包校验与旧 dist 仍对应上一版二进制。
+
+## 4. 阶段 3：CategoryModel 生产接入（已完成，2026-12-31）
+
+### 4.1 模型边界与生产调用链
+
+- 审查确认 `category_model.h/.cpp` 为无状态、WinRT-free 的纯模型：`EffectiveDestKey`/`EffectiveDestByName`/`DisplayNameForGroup`/`BuildDesiredState`/`AppListsEqual` 及配置变更纯函数；应用身份使用 `AppId`，仅在读取 schema v2 配置键与生成显示名时使用名称。
+- 正式 DLL 编译源加入 `model/category_model.cpp`（不加入其他未验证模型）。`ApplyPass` 唯一入口：
+  1. 阶段 2 完整快照采集与不完整快照保护保持不变；不完整快照不调用模型、不更新注册表/VM、不同步分组。
+  2. 使用临时 `AppRegistry trial = g_appRegistry` 调用 `Update`，基于 `trial` 校验 `observationIds` 与 `AppId→VM` 映射；校验失败不提交注册表/VM，避免模型读到不一致状态；通过后一次性提交 `g_appRegistry = trial` 与 `g_appVms.swap(newVms)`。
+  3. 构造 `NativeGroupSnapshot` 列表调用一次 `BuildDesiredState(g_cfg, g_appRegistry, nativeSnaps)`；`g_dirtyKeys` 直接使用其 `dirtyKeys`；原生分组按 `GroupPlan` + `AppListsEqual` 决定是否 `SetGroupApps(..., true)`（保留文件夹槽位）；自定义分组按 `desiredState.customGroups`（与 `cfg.customs` 同序）创建或比较 `(AppId, VM ABI)` 后增量同步。
+  4. `DesiredAppIdsFor`/`SyncCardItems` 通过 `DesiredAppIdsForLocked` 调用 `BuildDesiredState`（单分组计划）取得期望 AppId 列表；`CurrentDisplayNameFor`/`UpdateCard` 使用 `DisplayNameForGroup`。
+  5. `AddAppToCategory`/`RemoveAppFromCategory`/`CreateCustomCategory`/`DeleteCustomCategory` 改用 `ConfigAddAppToCategory`/`ConfigRemoveAppFromCategory`/`ConfigCreateCustom`/`ConfigDeleteCustom`；`ApplyRename`/`ApplyIcon` 未改。名称目的地查询（添加/移除应用对话框、原生菜单上下文）使用 `EffectiveDestByName`。
+  6. 删除生产内联重复实现：`EffectiveDestForEntryLocked`、`EffectiveDestByNameLocked`、`DesiredAppIdsForCustomLocked`、`DesiredAppIdsForNativeLocked`、`FindPresentAppByNameFirstLocked`、`FindPresentAppsByNameLocked`。
+- 线程安全：模型无状态，全部调用位于现有 `g_cfgMu` 递归锁内；注册表/VM 提交先于模型计算，失败的快照/映射不改变任何分类状态。
+- 模型修复（生产接入暴露）：`EffectiveDestByName` 与 `ConfigAddAppToCategory` 改为只选择 `present` 同名实例（对齐阶段 2 规则，不再使用可能命中缺席记录的 `FindByNameFirst`）；`EffectiveDestByName` 遇到无效 `appDest` 时继续检查自定义成员归属。无效/过期 `appDest` 现统一规范化为空并回退下一优先级（较原生产直接使用原值更安全，已在测试固定）。
+
+### 4.2 配置兼容性结论
+
+- schema v2 未改（`appDest`/`customs[].apps` 仍以显示名称为键，`renames`/`icons` 不变，配置路径/序列化不变）。
+- `ConfigMigrateAppRename` 与 `PruneConfigReferences` **未接入生产**：名称键下的自动改名存在同名/链式歧义，自动剪枝会在应用临时消失或卸载重装时误删用户配置；二者当前仅保留模型与单测，生产对 `RegistryUpdate.renamed/removedNames` 仅写诊断日志。后续若接入须单独设计冲突/备份策略。
+
+### 4.3 改动文件
+
+- `src/w11cat/model/category_model.cpp`：present-first 名称回退与无效 `appDest` 回退修复。
+- `src/w11cat/w11cat.cpp`：CategoryModel 接入、临时注册表提交、重复实现删除。
+- `tools/build_zig.ps1`：`$dllSources` 加入 `model/category_model.cpp`。
+- `src/w11cat/watch/expected_dll_hash.h`：构建脚本自动更新为 `23d28154…252dd5cb`（watcher 因内嵌哈希变化重建，注入逻辑/ABI 未改）。
+- `tests/unit_tests.cpp`：新增 `TestCategoryModelIntegration` 62 项断言。
+- 文档：`docs/audit-stage3.md`、本节。
+
+### 4.4 测试与实机验证
+
+- `tests/run_tests.ps1`：`UNIT_TESTS pass=333 fail=0`（阶段 2 271，新增 62）、`SECURITY_TESTS pass=43 fail=0`、`WATCHER_TESTS pass=4 fail=0`、`BOOTSTRAP_TESTS pass=6 fail=0`、`INSTALL_TESTS pass=407 fail=0`、`LIFECYCLE_TEST PASS cycles=3 immediate=1`、`ALL_TESTS_PASSED`（exit 0）。
+- 构建：`ZIG_BUILD_OK` DLL 830976 字节 `23d281544559f606d33e9b02d7df93ebf5d0ad2d1f17aea5282df517252dd5cb`；watcher 439808 字节 `562da3ae3c0d1343fab28dafee76c926b50d5aed54b99bfd6ebdea3e2aa2ed56`。
+- `tools/verify_release.ps1`：1 项失败（watcher 内嵌哈希 vs 未更新的 `dist/`），因本阶段不更新 dist/release 且不伪造哈希；留待发布阶段统一刷新。
+- 实机（Win11 26300，非管理员）使用本地临时包验证：新 DLL 注入、完整快照 50 应用、5 原生 + 2 自定义分类卡片与预览/overflow stack、移出自定义分类、移除应用、新建/重命名/删除自定义分类、关闭重开保持、连续扫描 `apps=50 live=50` 与 `nativeChanges=0`；右键菜单及原生「以管理员身份运行」等应用自带项显示正常（未执行实际提权启动）。测试后卸载临时包、恢复原始配置备份并重装官方 v1.0.1，临时文件已清理。
+
+### 4.5 遗留边界
+
+- 同名真实应用样本未实机覆盖（模型测试与映射校验覆盖）；不完整快照除初始 AllApps 指针不可用外未做真实故障注入；未重复展开分类截图与文件夹槽位验证（逻辑未改）；管理员启动未实际执行；改名/剪枝配置迁移未接入；`dist/`/`release.json`/README/Release 未更新，等待后续发布阶段。

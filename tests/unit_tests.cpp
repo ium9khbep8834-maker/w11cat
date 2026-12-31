@@ -538,6 +538,208 @@ static void TestCategoryModel() {
     CHECK(pr.appDest.size() == 1 && pr.appDest.count(L"Live") == 1, "model: prune keeps live override");
 }
 
+static void TestCategoryModelIntegration() {
+    // ---- Model basics: create / rename / delete / duplicate add-remove / order ----
+    Config c;
+    ConfigCreateCustom(c, L"k1", L"First");
+    ConfigCreateCustom(c, L"k2", L"Second");
+    CHECK(c.customs.size() == 2 && c.customs[0].id == L"k1" && c.customs[1].name == L"Second", "cm: create custom preserves order and fields");
+    c.customs[0].name = L"FirstRenamed";
+    CHECK(DisplayNameForGroup(c, L"custom:k1", L"F") == L"FirstRenamed", "cm: renamed custom reflected by display name");
+    CHECK(DisplayNameForGroup(c, L"custom:unknown", L"F") == L"F", "cm: unknown custom key falls back to native name");
+    ConfigDeleteCustom(c, L"custom:k1");
+    CHECK(c.customs.size() == 1 && c.customs[0].id == L"k2", "cm: delete custom removes only target");
+
+    AppRegistry r0 = MakeRegistry({ {L"Alpha", 1, 0x31}, {L"Beta", 1, 0x32} });
+    Config m;
+    ConfigCreateCustom(m, L"c1", L"One");
+    ConfigAddAppToCategory(m, r0, L"Alpha", L"custom:c1");
+    ConfigAddAppToCategory(m, r0, L"Alpha", L"custom:c1");
+    CHECK(m.customs[0].apps.size() == 1 && m.appDest[L"Alpha"] == L"custom:c1", "cm: duplicate add is idempotent");
+    ConfigRemoveAppFromCategory(m, L"Alpha", L"custom:c1");
+    ConfigRemoveAppFromCategory(m, L"Alpha", L"custom:c1");
+    CHECK(m.customs[0].apps.empty() && m.appDest.count(L"Alpha") == 0, "cm: duplicate remove is idempotent");
+    ConfigDeleteCustom(m, L"custom:missing");
+    ConfigDeleteCustom(m, L"cat:1");
+    CHECK(m.customs.size() == 1 && m.appDest.empty(), "cm: delete unknown/invalid key is a no-op");
+
+    Config dc;
+    ConfigCreateCustom(dc, L"a", L"A");
+    ConfigCreateCustom(dc, L"b", L"B");
+    dc.customs[0].apps = { L"P" };
+    dc.appDest[L"P"] = L"custom:a";
+    dc.icons[L"custom:a"] = { L"", L"x" };
+    ConfigDeleteCustom(dc, L"custom:a");
+    CHECK(dc.customs.size() == 1 && dc.customs[0].id == L"b", "cm: delete keeps remaining custom order");
+    CHECK(dc.appDest.empty() && dc.icons.empty(), "cm: delete custom removes appDest and icon refs");
+
+    // ---- AppRegistry integration: AppId membership and order ----
+    AppRegistry reg;
+    AppSnapshot s1; s1.apps = { {L"One", 1, 0x41}, {L"Two", 1, 0x42}, {L"Three", 2, 0x43} };
+    RegistryUpdate u1 = reg.Update(s1);
+    AppId idOne = u1.observationIds[0], idTwo = u1.observationIds[1], idThree = u1.observationIds[2];
+    CHECK(idOne && idTwo && idThree && idOne != idTwo && idTwo != idThree, "cm: distinct app ids assigned");
+    Config cfg1;
+    ConfigCreateCustom(cfg1, L"x", L"X");
+    cfg1.customs[0].apps = { L"Three", L"One" };
+    std::vector<NativeGroupSnapshot> gs1 = { {1, L"N1", {}}, {2, L"N2", {}} };
+    DesiredState d1 = BuildDesiredState(cfg1, reg, gs1);
+    CHECK(d1.nativeGroups.size() == 2 && d1.customGroups.size() == 1, "cm: plan counts");
+    CHECK(d1.nativeGroups[0].appIds.size() == 1 && d1.nativeGroups[0].appIds[0] == idTwo, "cm: native plan uses AppId membership and present order");
+    CHECK(d1.nativeGroups[1].appIds.empty(), "cm: app moved to custom leaves native plan");
+    CHECK(d1.customGroups[0].appIds.size() == 2 && d1.customGroups[0].appIds[0] == idThree && d1.customGroups[0].appIds[1] == idOne, "cm: custom plan order follows config apps order");
+    CHECK(d1.dirtyKeys.count(L"cat:2") && d1.dirtyKeys.count(L"custom:x") && d1.dirtyKeys.count(L"cat:1"), "cm: dirty keys cover moved app and custom");
+    CHECK(d1.nativeChanges, "cm: empty native current list differs from desired");
+    DesiredState d1b = BuildDesiredState(cfg1, reg, gs1);
+    CHECK(AppListsEqual(d1b.nativeGroups[0].appIds, d1.nativeGroups[0].appIds) && AppListsEqual(d1b.customGroups[0].appIds, d1.customGroups[0].appIds) && d1b.dirtyKeys == d1.dirtyKeys, "cm: repeated computation is deterministic");
+    CHECK(reg.PresentOrder().size() == 3 && cfg1.customs[0].apps.size() == 2, "cm: computation does not mutate registry/config");
+
+    // ---- VM rebuild keeps identity and classification ----
+    AppSnapshot s2; s2.apps = { {L"One", 1, 0x51}, {L"Two", 1, 0x52}, {L"Three", 2, 0x53} };
+    RegistryUpdate u2 = reg.Update(s2);
+    CHECK(u2.observationIds[0] == idOne && u2.observationIds[1] == idTwo && u2.observationIds[2] == idThree, "cm: VM rebuild keeps AppIds");
+    std::vector<NativeGroupSnapshot> gs2 = { {1, L"N1", {idTwo}}, {2, L"N2", {}} };
+    DesiredState d2 = BuildDesiredState(cfg1, reg, gs2);
+    CHECK(!d2.nativeChanges, "cm: classification stable after VM rebuild");
+    CHECK(d2.customGroups[0].appIds.size() == 2 && d2.customGroups[0].appIds[0] == idThree && d2.customGroups[0].appIds[1] == idOne, "cm: custom membership unchanged after VM rebuild");
+
+    // ---- Absent then recovered ----
+    AppSnapshot s3; s3.apps = { {L"Two", 1, 0x52}, {L"Three", 2, 0x53} };
+    RegistryUpdate u3 = reg.Update(s3);
+    CHECK(reg.FindById(idOne) && !reg.FindById(idOne)->present, "cm: absent app kept during grace generations");
+    CHECK(reg.PresentOrder().size() == 2, "cm: absent app leaves present order");
+    DesiredState d3 = BuildDesiredState(cfg1, reg, { {1, L"N1", {u3.observationIds[0]}}, {2, L"N2", {u3.observationIds[1]}} });
+    CHECK(d3.customGroups[0].appIds.size() == 1 && d3.customGroups[0].appIds[0] == idThree, "cm: absent app excluded from custom plan");
+    CHECK(d3.nativeGroups[0].appIds.size() == 1 && d3.nativeGroups[0].appIds[0] == u3.observationIds[0], "cm: absent app excluded from native plan");
+    AppSnapshot s4; s4.apps = { {L"One", 1, 0x61}, {L"Two", 1, 0x62}, {L"Three", 2, 0x63} };
+    RegistryUpdate u4 = reg.Update(s4);
+    CHECK(u4.observationIds[0] == idOne && reg.FindById(idOne)->absentGenerations == 0, "cm: recovered app keeps AppId and resets absence");
+    DesiredState d4 = BuildDesiredState(cfg1, reg, { {1, L"N1", {u4.observationIds[1]}}, {2, L"N2", {}} });
+    CHECK(d4.customGroups[0].appIds.size() == 2 && d4.customGroups[0].appIds[0] == idThree && d4.customGroups[0].appIds[1] == idOne, "cm: recovered app returns to custom plan in order");
+
+    // ---- Duplicate display names, different native categories ----
+    AppRegistry dreg;
+    AppSnapshot ds; ds.apps = { {L"Dup", 1, 0x71}, {L"Dup", 2, 0x72} };
+    RegistryUpdate du = dreg.Update(ds);
+    AppId dup1 = du.observationIds[0], dup2 = du.observationIds[1];
+    CHECK(dup1 && dup2 && dup1 != dup2, "cm: duplicate names get distinct AppIds");
+    Config nocfg;
+    DesiredState ddup = BuildDesiredState(nocfg, dreg, { {1, L"N1", {}}, {2, L"N2", {}} });
+    CHECK(ddup.nativeGroups[0].appIds.size() == 1 && ddup.nativeGroups[0].appIds[0] == dup1, "cm: dup instance 1 stays in its native group");
+    CHECK(ddup.nativeGroups[1].appIds.size() == 1 && ddup.nativeGroups[1].appIds[0] == dup2, "cm: dup instance 2 stays in its native group");
+    Config dcfg2;
+    ConfigCreateCustom(dcfg2, L"both", L"Both");
+    dcfg2.customs[0].apps = { L"Dup" };
+    DesiredState ddup2 = BuildDesiredState(dcfg2, dreg, { {1, L"N1", {}}, {2, L"N2", {}} });
+    CHECK(ddup2.customGroups[0].appIds.size() == 2 && ddup2.nativeGroups[0].appIds.empty() && ddup2.nativeGroups[1].appIds.empty(), "cm: name-keyed custom membership applies to all same-name instances");
+    Config dcfg3;
+    dcfg3.appDest[L"Dup"] = L"cat:1";
+    CHECK(EffectiveDestKey(dcfg3, *dreg.FindById(dup1)) == L"cat:1" && EffectiveDestKey(dcfg3, *dreg.FindById(dup2)) == L"cat:1", "cm: explicit appDest applies to all same-name instances");
+    DesiredState ddup3 = BuildDesiredState(dcfg3, dreg, { {1, L"N1", {}}, {2, L"N2", {}} });
+    CHECK(ddup3.nativeGroups[0].appIds.size() == 2 && ddup3.nativeGroups[0].appIds[0] == dup1 && ddup3.nativeGroups[0].appIds[1] == dup2 && ddup3.nativeGroups[1].appIds.empty(), "cm: name-keyed native override gathers all same-name instances in present order");
+
+    // ---- Name compatibility must only use a PRESENT instance ----
+    AppRegistry preg;
+    AppSnapshot ps1; ps1.apps = { {L"Dup", 1, 0x81}, {L"Dup", 2, 0x82} };
+    RegistryUpdate pu1 = preg.Update(ps1);
+    AppId p1 = pu1.observationIds[0], p2 = pu1.observationIds[1];
+    AppSnapshot ps2; ps2.apps = { {L"Dup", 2, 0x82} };
+    RegistryUpdate pu2 = preg.Update(ps2);
+    CHECK(!preg.FindById(p1)->present && preg.FindById(p2)->present && pu2.observationIds[0] == p2, "cm: first duplicate becomes absent");
+    Config pcfg;
+    CHECK(EffectiveDestByName(pcfg, preg, L"Dup") == L"cat:2", "cm: name compatibility uses first PRESENT same-name instance");
+    ConfigAddAppToCategory(pcfg, preg, L"Dup", L"cat:2");
+    CHECK(pcfg.appDest.count(L"Dup") == 0, "cm: add-to-native checks present instance native category");
+    Config pfix;
+    pfix.appDest[L"Dup"] = L"cat:2";
+    ConfigAddAppToCategory(pfix, preg, L"Dup", L"cat:1");
+    CHECK(pfix.appDest[L"Dup"] == L"cat:1", "cm: add-to-foreign-native sets override based on present instance");
+
+    // ---- Empty / invalid / duplicate inputs; incomplete snapshot leaves state untouched ----
+    Config empty;
+    AppRegistry ereg;
+    DesiredState ed = BuildDesiredState(empty, ereg, {});
+    CHECK(ed.nativeGroups.empty() && ed.customGroups.empty() && !ed.nativeChanges && ed.dirtyKeys.empty(), "cm: empty input yields empty state");
+    Config keepCfg;
+    ConfigCreateCustom(keepCfg, L"kc", L"Keep");
+    keepCfg.customs[0].apps = { L"One" };
+    AppRegistry kreg = MakeRegistry({ {L"One", 1, 0x91} });
+    AppRegistry kregBefore = kreg;
+    DesiredState kd = BuildDesiredState(keepCfg, kreg, {});
+    CHECK(kd.nativeGroups.empty() && kd.customGroups.size() == 1 && kd.customGroups[0].appIds.size() == 1, "cm: no native groups leaves custom plan intact");
+    CHECK(kreg.PresentOrder() == kregBefore.PresentOrder() && keepCfg.customs[0].apps.size() == 1, "cm: desired-state computation never mutates inputs");
+
+    AppRegistry ireg = MakeRegistry({ {L"P", 1, 0xA1}, {L"Q", 1, 0xA2} });
+    AppId ip = ireg.FindByNameFirst(L"P")->id;
+    AppId iq = ireg.FindByNameFirst(L"Q")->id;
+    Config icfg;
+    DesiredState idup = BuildDesiredState(icfg, ireg, { {1, L"N1", {ip, ip}} });
+    CHECK(idup.nativeGroups.size() == 1 && idup.nativeGroups[0].appIds.size() == 2 && idup.nativeGroups[0].appIds[0] == ip && idup.nativeGroups[0].appIds[1] == iq, "cm: duplicate AppId in snapshot never duplicates plan entries");
+    CHECK(idup.nativeChanges, "cm: duplicate AppId snapshot differs from unique desired list");
+    DesiredState iinv = BuildDesiredState(icfg, ireg, { {1, L"N1", {999999, ip, iq}} });
+    CHECK(iinv.nativeGroups[0].appIds.size() == 2 && iinv.nativeGroups[0].appIds[0] == ip && iinv.nativeGroups[0].appIds[1] == iq, "cm: unknown AppId ignored in plan");
+    CHECK(iinv.nativeChanges, "cm: unknown AppId marks current list mismatch");
+    CHECK(ireg.FindById(999999) == nullptr, "cm: invalid AppId not resolvable");
+    DesiredState iunk = BuildDesiredState(icfg, ireg, { {9, L"Unknown", {}} });
+    CHECK(iunk.customGroups.empty() && iunk.nativeGroups.size() == 1 && iunk.nativeGroups[0].key == L"cat:9", "cm: snapshot only plans supplied native groups");
+
+    // ---- Stale / malformed config references are normalized ----
+    Config sc;
+    ConfigCreateCustom(sc, L"real", L"Real");
+    AppRegistry sreg = MakeRegistry({ {L"S", 2, 0xB1} });
+    AppEntry const* se = sreg.FindByNameFirst(L"S");
+    sc.appDest[L"S"] = L"custom:missing";
+    CHECK(EffectiveDestKey(sc, *se) == L"cat:2", "cm: invalid custom appDest falls back to native category");
+    sc.customs[0].apps = { L"S" };
+    CHECK(EffectiveDestKey(sc, *se) == L"custom:real", "cm: invalid appDest falls through to valid custom membership");
+    sc.customs[0].apps.clear();
+    sc.appDest[L"S"] = L"cat:-1";
+    CHECK(EffectiveDestKey(sc, *se) == L"cat:2", "cm: malformed cat key falls back to native category");
+    sc.appDest[L"S"] = L"cat:01";
+    CHECK(EffectiveDestKey(sc, *se) == L"cat:2", "cm: non-canonical cat key rejected");
+    sc.appDest[L"S"] = L"none";
+    CHECK(EffectiveDestKey(sc, *se) == L"none", "cm: none destination preserved");
+    sc.appDest[L"S"] = L"cat:2";
+    CHECK(EffectiveDestKey(sc, *se) == L"cat:2", "cm: canonical cat key honored");
+    sc.appDest.clear();
+    sc.appDest[L"S"] = L"";
+    CHECK(EffectiveDestKey(sc, *se) == L"cat:2", "cm: empty appDest falls back to native category");
+
+    Config nc;
+    ConfigCreateCustom(nc, L"nc", L"NC");
+    nc.customs[0].apps = { L"Ghost" };
+    nc.appDest[L"Ghost"] = L"custom:missing";
+    CHECK(EffectiveDestByName(nc, ereg, L"Ghost") == L"custom:nc", "cm: name dest skips invalid appDest and uses custom membership");
+    Config nabsent;
+    nabsent.appDest[L"Ghost"] = L"cat:2";
+    CHECK(EffectiveDestByName(nabsent, ereg, L"Ghost") == L"cat:2", "cm: name dest falls back to explicit appDest when no present instance");
+    CHECK(EffectiveDestByName(Config{}, preg, L"Nonexistent").empty(), "cm: unknown name dest is empty");
+
+    // ---- Moves and custom group ordering ----
+    Config oc;
+    ConfigCreateCustom(oc, L"first", L"First");
+    ConfigCreateCustom(oc, L"second", L"Second");
+    AppRegistry oreg = MakeRegistry({ {L"M", 1, 0xC1} });
+    AppId mid = oreg.PresentOrder()[0];
+    oc.customs[1].apps = { L"M" };
+    oc.appDest[L"M"] = L"custom:second";
+    DesiredState od = BuildDesiredState(oc, oreg, { {1, L"N1", {}} });
+    CHECK(od.customGroups.size() == 2 && od.customGroups[0].key == L"custom:first" && od.customGroups[1].key == L"custom:second", "cm: custom plan order follows config");
+    CHECK(od.customGroups[0].appIds.empty() && od.customGroups[1].appIds.size() == 1 && od.customGroups[1].appIds[0] == mid, "cm: member placed only in targeted custom");
+    CHECK(od.dirtyKeys.count(L"custom:first") && od.dirtyKeys.count(L"custom:second") && od.dirtyKeys.count(L"cat:1"), "cm: all customs and moved native marked dirty");
+    Config mv;
+    ConfigCreateCustom(mv, L"m1", L"M1");
+    ConfigCreateCustom(mv, L"m2", L"M2");
+    ConfigAddAppToCategory(mv, oreg, L"M", L"custom:m1");
+    ConfigAddAppToCategory(mv, oreg, L"M", L"custom:m2");
+    DesiredState md = BuildDesiredState(mv, oreg, { {1, L"N1", {}} });
+    CHECK(md.customGroups[0].appIds.empty() && md.customGroups[1].appIds.size() == 1 && md.customGroups[1].appIds[0] == mid, "cm: moved app appears only in destination custom");
+    ConfigAddAppToCategory(mv, oreg, L"M", L"cat:1");
+    CHECK(mv.appDest.count(L"M") == 0 && mv.customs[0].apps.empty() && mv.customs[1].apps.empty(), "cm: move back to own native clears config overrides");
+    DesiredState mback = BuildDesiredState(mv, oreg, { {1, L"N1", {}} });
+    CHECK(mback.nativeGroups[0].appIds.size() == 1 && mback.nativeGroups[0].appIds[0] == mid, "cm: moved-back app returns to native plan");
+}
+
 static void TestImageLimits() {
     CHECK(!w11img::FileSizeAllowed(0), "image empty file rejected");
     CHECK(w11img::FileSizeAllowed(1) && w11img::FileSizeAllowed(w11img::kMaxFileBytes), "image file size boundary");
@@ -623,6 +825,7 @@ int main() {
     TestConfigStatuses();
     TestAppRegistry();
     TestCategoryModel();
+    TestCategoryModelIntegration();
     TestImageLimits();
     TestCryptoAndPolicy();
     TestLifecycleCore();

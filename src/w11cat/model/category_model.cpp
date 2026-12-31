@@ -15,6 +15,16 @@ std::wstring NormalizeDest(Config const& cfg, std::wstring const& raw) {
     }
     return L"";
 }
+
+// Name-only compatibility lookup: only consider apps that are present in the
+// current registry snapshot (never stale absent records). Matches stage-2 rule.
+AppEntry const* FindPresentByNameFirst(AppRegistry const& reg, std::wstring const& name) {
+    for (AppId id : reg.PresentOrder()) {
+        auto const* e = reg.FindById(id);
+        if (e && e->present && e->name == name) return e;
+    }
+    return nullptr;
+}
 } // namespace
 
 std::wstring EffectiveDestKey(Config const& cfg, AppEntry const& e) {
@@ -31,9 +41,12 @@ std::wstring EffectiveDestKey(Config const& cfg, AppEntry const& e) {
 }
 
 std::wstring EffectiveDestByName(Config const& cfg, AppRegistry const& reg, std::wstring const& appName) {
-    if (auto* e = reg.FindByNameFirst(appName)) return EffectiveDestKey(cfg, *e);
+    if (auto* e = FindPresentByNameFirst(reg, appName)) return EffectiveDestKey(cfg, *e);
     auto it = cfg.appDest.find(appName);
-    if (it != cfg.appDest.end() && !it->second.empty()) return NormalizeDest(cfg, it->second);
+    if (it != cfg.appDest.end() && !it->second.empty()) {
+        std::wstring d = NormalizeDest(cfg, it->second);
+        if (!d.empty()) return d;
+    }
     for (auto const& c : cfg.customs) {
         if (std::find(c.apps.begin(), c.apps.end(), appName) != c.apps.end()) return CustomKey(c.id);
     }
@@ -123,7 +136,7 @@ void ConfigAddAppToCategory(Config& cfg, AppRegistry const& reg, std::wstring co
         }
         cfg.appDest[app] = targetKey;
     } else {
-        auto const* e = reg.FindByNameFirst(app);
+        auto const* e = FindPresentByNameFirst(reg, app);
         if (e && e->nativeCat >= 0 && KeyForCat(e->nativeCat) == targetKey) cfg.appDest.erase(app);
         else cfg.appDest[app] = targetKey;
     }

@@ -9,7 +9,7 @@ try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
 
 $ScriptVersion = '1.1.0'
-$ExpectedSourceCommit = '5b8ccdbb90542c0d5f76fc5ea2012f2ec6b29ca8'
+$ExpectedSourceCommit = 'bb15946ed6f7175fe80ae5210c98fe3d19ffb4d1'
 $ExpectedKeyId = 'w11cat-release-2026-rsa2048'
 $PublicKeyB64 = 'PFJTQUtleVZhbHVlPjxNb2R1bHVzPnhkWDRLa1VQcXFMSHhSUDlKOGhTWm1jY2RJNkdnS2NVUlA0QlJlR1VWZEo4dDZMUDFQTGJIOU1qODNCbHVXU0dUL1MyQ2wxMDhyZG8weWRZUDdGdGo3elErNlRIZG1TLzh0SkErTk4yRW5WT21lVjVyOW5vcHhycURoblU1YUIxSkpVa3BWZVRIaTNrR3dORFo0Vk9LV1N0OUNRWEtIREdwd2pBOEhmQ1ZjN3NyQWdMTkNya3BIUzc0bGZ4VjBRdk9LalJWcFI2aVJKd2cwTWdiOE1va0I0d1hTaGNQOW5kMnZQbDk2WjdoWUxGREZ5a0ZyaklxNCsveHUwbHpvU1VIS2hGbzk1Y3FqTmtDd1VQd2dSL0xEbTBDVEk1dHVLYnN0TTJvWnlMb3l5clNrTTdubGJBQ0NjUlB5Nm1qc1kwRFIyU0llZjI0MWVQdTI4N3o4cTZrUT09PC9Nb2R1bHVzPjxFeHBvbmVudD5BUUFCPC9FeHBvbmVudD48L1JTQUtleVZhbHVlPg=='
 $Sources = @('https://raw.githubusercontent.com/ium9khbep8834-maker/w11cat/v1.1.0/dist')

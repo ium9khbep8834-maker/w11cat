@@ -81,3 +81,38 @@
 - 只完成盘点与方案，不修改生产逻辑。
 - 国内镜像当前**未部署**；后续实现只提供多源框架与 GitHub 固定版本备用，不虚构镜像地址。
 - 当前 GitHub Release 资产仅作为历史版本存在，新安装链路不再依赖；不删除历史 Release，也不新增 Release。
+
+## 2. 阶段 6.1 可信清单与 bootstrap 验证
+
+### 2.1 信任链设计
+
+```
+README 一键命令（CMD 粘贴，内联逻辑只做下载 + 固定哈希校验 bootstrap）
+  ├─ 固定 tag v1.1.0 的 dist/bootstrap.ps1
+  └─ 校验 bootstrap 文件 SHA-256 == README 内嵌字面量
+       └─ 运行固定路径 bootstrap.ps1
+            ├─ 内置公钥（release/public-key.xml，RSA-2048，keyId=w11cat-release-2026-rsa2048）
+            ├─ 内置期望 version=1.1.0 与 sourceCommit（防回滚/错误版本）
+            ├─ 按源顺序：已配置国内镜像（当前为空）→ GitHub 固定版本 raw 源
+            ├─ 下载 release-manifest.json + release-manifest.sig
+            ├─ 先验证 RSA PKCS#1 v1.5 / SHA-256 签名（失败即拒绝该源）
+            ├─ 校验清单字段：formatVersion/product/version/sourceCommit/keyId/zip 名称/大小/哈希/DLL/watcher
+            ├─ 下载 w11cat-1.1.0.zip → 校验精确大小与 SHA-256
+            ├─ 安全解压（条目数/单文件/总大小限制、拒绝 .. / 绝对路径 / 盘符 / 反斜杠 / 符号链接、根路径必须为 w11cat-1.1.0/）
+            ├─ 校验解压出的 dist DLL/watcher 与 release/release.json 与签名清单一致
+            └─ 仅执行固定路径 w11cat-1.1.0\tools\install.ps1（不搜索、不执行其它脚本）
+```
+
+### 2.2 签名方案与实现
+
+- 算法：RSASSA-PKCS1-v1_5 + SHA-256，RSA-2048；签名文件为清单原始字节的 Base64 文本。
+- 私钥：仅存于维护者本机仓库外目录；`tools/sign_release.ps1` 拒绝使用仓库内路径的私钥，并在签名前核对私钥与 `release/public-key.xml` 一致，签名后自检。
+- 公钥：`release/public-key.xml`（SHA-256 `c3c955d1d21b964fc52ce412aca8015cbb38f26722183954ab86c52d675e2e9e`），`release/key-info.json` 记录 keyId/算法/指纹；bootstrap 生成时内置公钥与 keyId。
+- 清单字段由 bootstrap 与 `tools/release_trust.ps1` 双重校验；验证失败或字段不符一律失败关闭。
+- 不声称 Authenticode 已签名：二进制仍未做 Authenticode 代码签名，独立真实性来自离线 RSA 签名清单；bootstrap 自身由 README 固定 SHA-256 与固定 tag 约束。
+
+### 2.3 测试
+
+- 新增 `tests/test_release_trust.ps1`：37 项（RSA 签名/错误密钥/篡改/截断/空签名/畸形公钥、清单签名文件、字段绑定、缺失字段、key-info 指纹、sign_release 签名与拒绝仓库内密钥/不匹配密钥、make_bootstrap 校验与占位符替换/语法）。
+- 重写 `tests/test_bootstrap.ps1`：42 项（有效包、ZIP 篡改、清单篡改、错误密钥、缺签名、错误版本/提交/keyId/product/format、ZIP 大小/SHA 不符、路径穿越/绝对路径/反斜杠/越界根目录、缺失固定安装脚本、ZIP 内额外脚本不执行、解压产物与清单不一致、release.json 不一致、镜像失败切换、坏镜像版本切换、所有源失败清理、安装器退出码透传、临时目录清理）。
+- 结果：`RELEASE_TRUST_TESTS pass=37 fail=0`，`BOOTSTRAP_TESTS pass=42 fail=0`。

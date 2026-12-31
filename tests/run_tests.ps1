@@ -45,6 +45,10 @@ Write-Output '== test_security.ps1 =='
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'test_security.ps1')
 if ($LASTEXITCODE -ne 0) { throw 'test_security failed' }
 
+Write-Output '== test_release_trust.ps1 =='
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'test_release_trust.ps1')
+if ($LASTEXITCODE -ne 0) { throw 'test_release_trust failed' }
+
 Write-Output '== test_watcher.ps1 =='
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'test_watcher.ps1')
 if ($LASTEXITCODE -ne 0) { throw 'test_watcher failed' }

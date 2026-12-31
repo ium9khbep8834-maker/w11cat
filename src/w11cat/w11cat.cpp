@@ -159,10 +159,8 @@ static std::wstring GetModuleVersionString(HMODULE hMod) {
     return result;
 }
 
-static void ProbeStartMenuModuleInfo() {
-    g_supportedVersion = false;
-    g_startMenuSize = 0;
-    if (!g_base) return;
+static DWORD QueryStartMenuModuleSizeOnce() {
+    DWORD size = 0;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
     if (snap != INVALID_HANDLE_VALUE) {
         MODULEENTRY32W me{};
@@ -170,12 +168,36 @@ static void ProbeStartMenuModuleInfo() {
         if (Module32FirstW(snap, &me)) {
             do {
                 if (_wcsicmp(me.szModule, L"StartMenu.dll") == 0) {
-                    g_startMenuSize = me.modBaseSize;
+                    size = me.modBaseSize;
                     break;
                 }
             } while (Module32NextW(snap, &me));
         }
         CloseHandle(snap);
+    }
+    if (size == 0 && g_base) {
+        // During early injection the Toolhelp module snapshot can briefly report
+        // SizeOfImage=0; fall back to the loader's module information.
+        struct W11ModuleInfo { LPVOID base; DWORD size; LPVOID entry; };
+        using GetModInfoFn = BOOL(WINAPI*)(HANDLE, HMODULE, W11ModuleInfo*, DWORD);
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        auto fn = k32 ? (GetModInfoFn)GetProcAddress(k32, "K32GetModuleInformation") : nullptr;
+        if (fn) {
+            W11ModuleInfo mi{};
+            if (fn(GetCurrentProcess(), (HMODULE)g_base, &mi, sizeof(mi))) size = mi.size;
+        }
+    }
+    return size;
+}
+
+static void ProbeStartMenuModuleInfo() {
+    g_supportedVersion = false;
+    g_startMenuSize = 0;
+    if (!g_base) return;
+    for (int attempt = 0; attempt < 20 && g_startMenuSize == 0; attempt++) {
+        g_startMenuSize = QueryStartMenuModuleSizeOnce();
+        if (g_startMenuSize > 0) break;
+        Sleep(25);
     }
     std::wstring ver = GetModuleVersionString((HMODULE)g_base);
     g_supportedVersion = (ver.size() > 0 && ver == w11rva::kSupportedStartMenuVersion && g_startMenuSize > 0);

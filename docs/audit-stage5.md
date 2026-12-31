@@ -312,3 +312,65 @@
 - R7 锁顺序复审：`SyncVectorItems` 只操作 WinRT 集合，不取任何新锁；`g_stackMu` 仍在 snapshot 采集锁释放后获取，未扩大临界区；未出现锁顺序反转。
 - R11（GDI/内存是否回落）：留待 5.3 长时间浸泡与重复开关数据判定。
 - 阶段 5.2 两个独立提交：卡片异常恢复 `ade25e7`（5.2-A）与窗口事件撤销（5.2-B，见最终提交清单）。
+
+## 四、阶段 5.3：压力与兼容性验证
+
+### 4.1 重复打开/关闭 100 次
+
+脚本：`build/s5/stress_openclose.ps1`（本地测试脚本，未提交；通过真实任务栏开始按钮切换，检测前景窗口状态，循环 100 次开+关）。
+
+| 指标 | 结果 |
+|---|---:|
+| 完整开/关循环 | 100 |
+| 总耗时 | 41.85s |
+| 打开失败 / 关闭失败 | 0 / 0 |
+| 打开平均 / 最大 | 174ms / 275ms |
+| 关闭平均 / 最大 | 159ms / 633ms |
+| 宿主存活 + 模块加载（每 10 轮检查） | True |
+| 日志坏行（incomplete/ERROR/sync failed/exception/card fail） | 0 |
+| 宿主重建导致的卡片修正日志 / 自定义分组重建日志 | 241 / 160 |
+| 卡片 `card.fail.*` / `exceptions.unknown` | 0 / 0 |
+| 结束后截图 | 类别卡片 4 槽紧凑、无空白/重复（`build/s5-after-100openclose.png`，未提交） |
+
+**资源增长归因实验（重要）**：100 次开关后 StartMenuExperienceHost Private Bytes 由约 87~90MB 升至约 132~141MB。为判断是否为插件泄漏，做了对照：
+
+| 场景 | 开关前 Private / WS | 100 次开关后 Private / WS | 说明 |
+|---|---:|---:|---|
+| 含原始自定义配置（插件） | 约 88~95MB（同宿主前序基线） | 141.0MB / 164.2MB | 期间自定义分组重建 160 次、卡片修正 241 次 |
+| 空自定义配置（插件，dirty=0） | 87.2MB / 117.8MB | 132.1MB / 162.5MB | 无自定义分组、无卡片修正（`card.changedLogs=0`、`groupRebuildLogs=0`），仍增长约 45MB |
+| **纯原生宿主（停止 watcher，宿主不加载 w11cat.dll）** | 88.9MB / 118.7MB | 131.8MB / 161.7MB | `hasDll=False`，同样增长约 43MB |
+| 关闭菜单后空闲 20s（插件） | 140.9MB / 164.2MB | 142.1MB / 165.8MB | 不回落 |
+
+结论：该增长在**不加载 w11cat.dll 的原生 StartMenuExperienceHost** 上同样出现（约 0.43MB/次开关），插件与空配置对照数值几乎一致，**不是本插件引入的泄漏**；判定为 Windows 11 Build 26300 原生开始菜单宿主在频繁开关下的行为（XAML/宿主缓存或原生泄漏）。阶段 5.3 长时浸泡继续观察增长是否与开关次数相关，并记录未解释边界。
+
+### 4.2 分类变更与配置压力（11 轮）
+
+脚本 `build/s5/stress_config.ps1`（备份配置派生 11 组配置，每轮 写配置 → 重启宿主 → 等注入/运行 → 检查新日志/扫描/计划/卡片同步 → 记录）：
+
+| 轮次 | 场景 | 新宿主注入/运行 | bad 行 | 启动前瞬态 incomplete | 分组操作日志 | 卡片同步日志 |
+|---|---|---|---:|---:|---:|---:|
+| 1 | 移动 DeepSeek 到 其他 | True/True | 0 | 1 | 2 | 2 |
+| 2 | 移动多个 ai 应用到原生分类 | True/True | 0 | 1 | 2 | 3 |
+| 3 | ai 增至 8 应用（overflow） | True/True | 0 | 0 | 2 | 4 |
+| 4 | 从 ai 移除 ChatGPT | True/True | 0 | 0 | 2 | 2 |
+| 5 | 新建 big 自定义分类（8 应用） | True/True | 0 | 0 | 3 | 4 |
+| 6 | 两个自定义分类之间移动应用 | True/True | 0 | 0 | 4 | 0（后续日志窗口外） |
+| 7 | 重命名自定义分类 + 新建 | True/True | 0 | 0 | 3 | 4 |
+| 8 | 删除自定义分类但 appDest 仍残留引用 | True/True | 0 | 0 | 2 | 3 |
+| 9 | 原生/自定义混合增减 | True/True | 0 | 0 | 3 | 4 |
+| 10 | 两个大自定义分组 + 空 ai | True/True | 0 | 0 | 4 | 5 |
+| 11 | 恢复原始配置 | True/True | 0 | 0 | 2 | 3 |
+
+- **发现并修复的真实缺陷（启动竞态）**：在 5.3 压力测试中，部分新宿主启动时 `ProbeStartMenuModuleInfo` 通过 Toolhelp 快照读到 `StartMenu.dll modBaseSize = 0`，导致 `supported=0` → **跳过全部 Hook，UI 停留在原生状态**（日志 `[init] StartMenu.dll ... size=0x0 supported=0` / `[hook] ... all hooks skipped`），直到再次重启宿主才恢复；在 22+ 次新宿主启动中复现至少 2 次。
+  - 修复：`w11cat.cpp` 新增 `QueryStartMenuModuleSizeOnce()`（Toolhelp 读取 0 时用 `K32GetModuleInformation` 兜底）与 `ProbeStartMenuModuleInfo` 最多 20×25ms 的重试；版本/哈希检查逻辑不变，正常启动仍首次成功，不改变 Hook/RVA/ABI。
+  - 回归：修复后 11 轮分类压力全通过（`CONFIG_STRESS rounds=11 started=11 failed=0 badLines=0`）；随后追加启动探测复测。
+- **启动前瞬态 incomplete 说明**：新宿主刚 attach 时偶发 `[apply] incomplete snapshot: AllApps global pointer unavailable` 或 `no confirmable native categories`，发生在首个完整 `[scan]/[plan]` 之前；按阶段 2 保护逻辑，此时不更新注册表/VM、不同步卡片，下一次重试（Tick/CatGroups）在约 0.9~1s 内成功完成并生成正常计划/卡片同步。不属于运行期快照损坏，也不导致应用消失或配置变化。
+
+### 4.3 启动竞态修复（阶段 5.3 独立提交）
+
+- 修改：`src/w11cat/w11cat.cpp`（`QueryStartMenuModuleSizeOnce`、`ProbeStartMenuModuleInfo` 重试/兜底）、`src/w11cat/watch/expected_dll_hash.h`（构建自动更新）、文档；
+- 构建：DLL 967680 字节，SHA-256 `c4a8caf0300af44a3b0edda5db81c8a0969e0f3d9e37f49ed77c9ab83a7e46d9`；watcher 439808 字节，SHA-256 `490243efd85a6ae4f1e072a52df971cbe30c0921324ef4d507cd42480d3622ca`（内嵌哈希一致）；
+- 自动化：`UNIT_TESTS pass=378`、`SECURITY 43`、`WATCHER 4`、`BOOTSTRAP 6`、`INSTALL 407`、`LIFECYCLE PASS`、`ALL_TESTS_PASSED`。
+- 提交：`（阶段 5 最终提交清单统一填写实际 SHA）`。
+
+### 4.4 宿主/Explorer 重启、长时浸泡与兼容性（进行中，完成后补充）

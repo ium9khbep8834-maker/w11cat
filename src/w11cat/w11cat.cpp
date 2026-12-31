@@ -1074,6 +1074,7 @@ static void ApplyPass() {
         std::wstring const& groupName = plan->name;
         std::vector<AppId> const& desired = plan->appIds;
         auto it = g_customGroups.find(key);
+        bool needCreate = false;
         if (it != g_customGroups.end()) {
             void* abi = winrt::get_abi(it->second);
             bool inVec = VectorContainsAbi(vec, abi);
@@ -1086,15 +1087,17 @@ static void ApplyPass() {
             } else if (inVec && isRoot) {
                 // already visible
             } else if (!inVec && isRoot) {
-                // Root group vanished from the native vector (host rebuild or promotion): recreate it.
-                Log(L"[apply] custom group '%ls' vanished from vector, recreating", groupName.c_str());
+                // Root group missing from vector (host rebuild or promotion from nested): recreate it.
+                Log(L"[apply] root custom group '%ls' not visible, recreating", groupName.c_str());
                 g_customPtrToKey.erase(abi);
                 g_ccImplByKey.erase(key);
                 w11ui::ForgetCardSyncKey(key);
-                it = g_customGroups.erase(it);
+                g_customGroups.erase(it);
+                it = g_customGroups.end();
+                needCreate = true;
             }
         }
-        if (it == g_customGroups.end()) {
+        if (needCreate || it == g_customGroups.end()) {
             wf::IInspectable grp = CreateGroup(groupName, desired);
             if (!grp) { customScope.fail(); continue; }
             void* abi = winrt::get_abi(grp);

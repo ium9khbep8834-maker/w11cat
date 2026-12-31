@@ -312,6 +312,14 @@ std::vector<std::wstring> NormalizeCategoryTree(Config& cfg) {
         }
         c.apps.swap(clean);
     }
+    for (auto it = cfg.appDest.begin(); it != cfg.appDest.end();) {
+        if (IsCustomCategoryKey(it->second) && FindCustomNode(cfg, it->second) == nullptr) {
+            warnings.push_back(L"cleared appDest to missing custom node: " + it->first + L" -> " + it->second);
+            it = cfg.appDest.erase(it);
+        } else {
+            ++it;
+        }
+    }
     return warnings;
 }
 

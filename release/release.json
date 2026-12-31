@@ -1,26 +1,27 @@
 {
     "product":  "w11cat",
-    "version":  "1.0.1",
-    "releaseTag":  "v1.0.1",
-    "sourceCommit":  "76cf5d5cb5a441c89d72827f080571ae8149bc68",
-    "builtAtUtc":  "2026-12-30T06:38:40Z",
+    "version":  "1.1.0",
+    "sourceCommit":  "5b8ccdbb90542c0d5f76fc5ea2012f2ec6b29ca8",
+    "builtAtUtc":  "2026-12-31T06:55:54Z",
+    "buildConfiguration":  "Release",
+    "sourceTreeClean":  true,
+    "buildArgs":  "-target x86_64-windows-gnu -std=c++20 -O2 -shared -DUNICODE -D_UNICODE (see tools/build_zig.ps1)",
     "toolchain":  {
                       "zig":  "0.15.2",
                       "windowsSdk":  "10.0.22621.0",
-                      "cppwinrt":  "Windows SDK 10.0.22621.0",
+                      "cppwinrt":  "Windows SDK cppwinrt headers",
                       "minhook":  {
                                       "version":  "vendored snapshot",
                                       "filesDigestSha256":  "a4fe77ecf422ce081e215e137cae9dbe7a79889211f0aa2fd5664f8a7f157686"
                                   }
                   },
-    "buildArgs":  "-target x86_64-windows-gnu -std=c++20 -O2 -shared -DUNICODE -D_UNICODE (see tools/build_zig.ps1)",
     "artifacts":  {
                       "w11cat.dll":  {
-                                         "sha256":  "56d30945d61b6f08e6857af2f6ac79c5c9596b49522b954222ab1de14a607e92",
-                                         "size":  792576
+                                         "sha256":  "82e6997e364c8bb1bb5c1fc2326cfcecead364a2258d17c925ef21d93ce8995d",
+                                         "size":  967680
                                      },
                       "w11cat-watch.exe":  {
-                                               "sha256":  "b571cb1adef57a344c530f71758cc34113374cdeb706058d118abf47f6079ff8",
+                                               "sha256":  "505d1967f98bd33c429cc4b725a01cf79106d91d358a544b98b9e8e4357b3035",
                                                "size":  439808
                                            }
                   },
@@ -28,9 +29,21 @@
                       "signed":  false,
                       "required":  false,
                       "status":  "NotSigned",
-                      "publisherSubject":  "",
-                      "publisherThumbprint":  "",
-                      "note":  "Unsigned release: no trusted code-signing certificate configured; integrity enforced by SHA-256 release metadata and embedded watcher hash"
+                      "kind":  "Authenticode",
+                      "note":  "Binaries are not Authenticode-signed. Independent release authenticity comes from the offline RSA-signed release manifest (release-manifest.json/.sig); SHA-256 alone is integrity only."
                   },
-    "requiresDllSha256":  "56d30945d61b6f08e6857af2f6ac79c5c9596b49522b954222ab1de14a607e92"
+    "distribution":  {
+                         "mode":  "fixed-version-raw",
+                         "tag":  "v1.1.0",
+                         "bootstrap":  "dist/bootstrap.ps1",
+                         "bootstrapSha256":  "840e174055e74bf7dc8cab277302be8e561670d4609614de6d5edc0a6b9689aa",
+                         "sources":  [
+                                         "https://raw.githubusercontent.com/ium9khbep8834-maker/w11cat/v1.1.0/dist"
+                                     ],
+                         "mirrors":  [
+
+                                     ],
+                         "keyId":  "w11cat-release-2026-rsa2048"
+                     },
+    "requiresDllSha256":  "82e6997e364c8bb1bb5c1fc2326cfcecead364a2258d17c925ef21d93ce8995d"
 }

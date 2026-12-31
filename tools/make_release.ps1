@@ -171,7 +171,8 @@ $meta = [ordered]@{
     }
     requiresDllSha256 = $dllSha
 }
-[System.IO.File]::WriteAllText((Join-Path $releaseDir 'release.json'), (($meta | ConvertTo-Json -Depth 8) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+$releaseJsonText = (($meta | ConvertTo-Json -Depth 8).Replace("`r`n", "`n")) + "`n"
+[System.IO.File]::WriteAllText((Join-Path $releaseDir 'release.json'), $releaseJsonText, (New-Object System.Text.UTF8Encoding($false)))
 
 # ---- deterministic package ZIP ----
 Add-Type -AssemblyName System.IO.Compression
@@ -246,7 +247,9 @@ $manifest = [ordered]@{
 $manifestPath = Join-Path $dist 'release-manifest.json'
 $sigPath = Join-Path $dist 'release-manifest.sig'
 if (Test-Path -LiteralPath $sigPath) { Remove-Item -LiteralPath $sigPath -Force }
-[System.IO.File]::WriteAllText($manifestPath, (($manifest | ConvertTo-Json -Depth 8) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+$manifestText = (($manifest | ConvertTo-Json -Depth 8).Replace("`r`n", "`n")) + "`n"
+if ($manifestText.Contains("`r")) { throw 'manifest contains CR bytes; signed artifact must be canonical LF' }
+[System.IO.File]::WriteAllText($manifestPath, $manifestText, (New-Object System.Text.UTF8Encoding($false)))
 if (-not $SkipSign) {
     $signOut = & (Join-Path $PSScriptRoot 'sign_release.ps1') -ManifestPath $manifestPath -SignaturePath $sigPath -KeyPath $SigningKeyPath -PublicKeyPath $PublicKeyPath
     Write-Output ('MANIFEST_SIGNED_STAGE ' + $signOut)

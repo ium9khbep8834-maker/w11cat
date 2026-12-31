@@ -44,6 +44,10 @@ $watch = Join-Path $dist 'w11cat-watch.exe'
 $bootstrap = Join-Path $dist 'bootstrap.ps1'
 $manifestPath = Join-Path $dist 'release-manifest.json'
 $sigPath = Join-Path $dist 'release-manifest.sig'
+$manifestRawText = [System.IO.File]::ReadAllText($manifestPath, [System.Text.Encoding]::UTF8)
+Check (-not $manifestRawText.Contains("`r")) 'release-manifest.json uses canonical LF bytes (no CRLF normalization)'
+$releaseRawText = [System.IO.File]::ReadAllText($releaseJsonPath, [System.Text.Encoding]::UTF8)
+Check (-not $releaseRawText.Contains("`r")) 'release/release.json uses canonical LF bytes (no CRLF normalization)'
 
 $missing = @()
 foreach ($p in @($versionPath, $releaseJsonPath, $keyInfoPath, $pubPath, $sums, $dll, $watch, $bootstrap, $manifestPath, $sigPath)) {

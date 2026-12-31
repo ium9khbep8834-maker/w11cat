@@ -84,6 +84,7 @@ namespace wst = winrt::Windows::Storage;
 #include "model/app_registry.h"
 #include "model/category_model.h"
 #include "model/category_tree.h"
+#include "model/panel_nav.h"
 #include "model/card_layout.h"
 #include "model/startmenu_classes.h"
 #include "storage/config_store.h"
@@ -268,6 +269,7 @@ static std::map<void*, void*> g_implByInner; // CategoryControl 内部 XAML 对�
 // 配置真正改变了应用归属的分组（cat:N / custom:id）：只有这些卡片的槽位需要修正
 static std::set<std::wstring> g_dirtyKeys;
 static std::map<int, std::wstring> g_nativeNames;          // catId -> native display name
+static PanelNav g_nav;   // 面板导航 view 状态（rootKey + stack<key>；数据源仍为 category_tree）
 // AppRegistry 是应用名称/原生分类/身份/存在状态/顺序的唯一数据源；
 // g_appVms 仅保存当前快照中 AppId -> WinRT VM 强引用，两者都由 g_cfgMu 保护。
 static AppRegistry g_appRegistry;
@@ -1473,13 +1475,17 @@ static std::wstring NewCustomId() {
     swprintf(buf, 64, L"c%04d%02d%02d%02d%02d%02d%02d%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, counter++);
     return buf;
 }
+static void PanelLayerMarkDirty();
 static void CommitChange() {
     {
         std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
         SaveConfigLocked();
+        // 删除/移动/重命名后按真实 parent 链重建导航（view 状态始终跟随 category_tree）
+        PanelNavReconcile(g_nav, g_cfg);
     }
     ApplyPass();
     VisualPass();
+    PanelLayerMarkDirty();
 }
 static void AddAppToCategory(std::wstring const& app, std::wstring const& targetKey) {
     std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
@@ -2147,6 +2153,7 @@ static bool CanExpandCategory(std::wstring const& key) {
     if (it != g_ccImplByKey.end() && it->second == impl) g_ccImplByKey.erase(it);
     return false;
 }
+static void PanelLayerRequestRefresh();
 static void ExpandCategoryByKey(std::wstring const& key) {
     if (!g_onCategoryOpened) { Log(L"[expand] OnCategoryOpened unavailable, key=%ls", key.c_str()); return; }
     void* impl = nullptr;
@@ -2165,15 +2172,42 @@ static void ExpandCategoryByKey(std::wstring const& key) {
         return;
     }
     Log(L"[expand] OnCategoryOpened key=%ls impl=%p", key.c_str(), impl);
-    try { g_onCategoryOpened(impl); } catch (hresult_error const& e) { Log(L"[expand] hresult 0x%08X", (unsigned)e.code().value); } catch (...) { LogUnknownException(__LINE__); }
+    try { g_onCategoryOpened(impl); } catch (hresult_error const& e) { Log(L"[expand] hresult 0x%08X", (unsigned)e.code().value); return; } catch (...) { LogUnknownException(__LINE__); return; }
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+        if (PanelNavStart(g_nav, g_cfg, key)) Log(L"[nav] start root=%ls depth=1", key.c_str());
+        else Log(L"[nav] start rejected: unknown category key=%ls", key.c_str());
+    }
+    PanelLayerRequestRefresh();
 }
 
 // 向菜单集合追加「分类管理」相关项（本 DLL 自己的菜单与原生菜单追加的二级菜单共用）
 // includeMoveSub: 是否把「将「app」移动到 ▸」作为嵌套子菜单放在这里（我们的菜单用）；
 // 原生菜单里该子菜单是顶层单独一项（平铺分类），这里传 false。
+// 依据菜单打开时记录的上下文解析「新建子分类…」的父级：
+//  navBound：目标就是当前面板显示的分类 → 校验导航未变化且仍为该分类，按导航当前节点创建；
+//  否则：目标为菜单自身携带的明确分类 key（根卡片/嵌套卡片）→ 校验存在。
+//  过期/无效一律拒绝（绝不静默回退根级）。
+static bool ResolveCreateSubParent(std::wstring const& key, bool navBound, unsigned long long gen, std::wstring& outParent) {
+    std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+    if (navBound) {
+        if (!g_nav.active || g_nav.gen != gen || PanelNavCurrent(g_nav) != key) return false;
+        return PanelNavParentForCreate(g_nav, g_cfg, outParent);
+    }
+    return PanelNavParentForCard(g_cfg, key, outParent);
+}
+
 static void AppendCategoryActions(wfc::IVector<wuxc::MenuFlyoutItemBase> const& items, std::wstring const& key, std::wstring const& appName, bool withHeader, bool includeMoveSub) {
     std::wstring curName = CurrentDisplayNameFor(key);
     bool isCustom = IsCustomKey(key);
+    // 菜单打开时绑定「当前面板导航上下文」；回调执行时校验（防延迟回调落到错误层级）。
+    PanelMenuCtx mctx;
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+        mctx = PanelNavCaptureMenu(g_nav);
+    }
+    bool navBound = mctx.valid && mctx.key == key;
+    unsigned long long navGen = mctx.gen;
     if (withHeader) {
         items.Append(MakeMenuItem(L"分类：" + curName, L"", nullptr, false));
         items.Append(wuxc::MenuFlyoutSeparator());
@@ -2254,7 +2288,14 @@ static void AppendCategoryActions(wfc::IVector<wuxc::MenuFlyoutItemBase> const& 
     items.Append(wuxc::MenuFlyoutSeparator());
     {
         auto k = key;
-        items.Append(MakeMenuItem(L"新建子分类…", L"\uE710", [k]() { ShowNewCategoryDialog(k); }));
+        items.Append(MakeMenuItem(L"新建子分类…", L"\uE710", [k, navBound, navGen]() {
+            std::wstring parent;
+            if (!ResolveCreateSubParent(k, navBound, navGen, parent)) {
+                Log(L"[menu] create-subcategory rejected: stale/invalid context key=%ls navBound=%d", k.c_str(), navBound ? 1 : 0);
+                return;
+            }
+            ShowNewCategoryDialog(parent);
+        }));
     }
     items.Append(MakeMenuItem(L"新建分类…", L"\uE710", []() { ShowNewCategoryDialog(L""); }));
 }
@@ -2321,6 +2362,418 @@ static void ShowBlankAreaMenu(wux::FrameworkElement anchor, wf::Point const& pt)
     menu.Items().Append(MakeMenuItem(L"新建分类…", L"\uE710", []() { ShowNewCategoryDialog(L""); }));
     g_activeMenu = menu;
     ShowMenuAt(menu, anchor, pt);
+}
+
+
+// ============================================================ 面板内嵌套分类层（阶段 7.2-C3/C4）
+// 稳定边界：不改 Hook/RVA/ABI；不把自定义组对象写入原生 Apps 集合（已验证失败）；
+// 只做可逆的视觉层注入（子分类卡片行 + 返回按钮）与 ItemsSource 临时切换（root -> 子分类隐藏组 Apps）。
+static const double kCardRowH = 152.0;
+static void PanelLayerEnter(std::wstring const& childKey);
+static void PanelLayerBack();
+static void PanelLayerApply();
+
+struct PanelLayerInfo {
+    bool found = false;
+    wuxc::GridView grid{nullptr};
+    wux::FrameworkElement host{nullptr};
+    wuxc::TextBlock title{nullptr};
+};
+
+struct PanelLayerState {
+    bool attached = false;
+    bool refreshPending = false;
+    wuxc::GridView grid{nullptr};
+    wux::FrameworkElement host{nullptr};
+    wuxc::Grid hostGrid{nullptr};
+    wuxc::TextBlock title{nullptr};
+    bool titleSaved = false;
+    std::wstring origTitle;
+    wux::Thickness origMargin{0, 0, 0, 0};
+    bool marginSaved = false;
+    wuxc::StackPanel layer{nullptr};
+    wuxc::Button backBtn{nullptr};
+    wuxc::StackPanel cards{nullptr};
+    wf::IInspectable savedSource{nullptr};
+    bool swapped = false;
+    std::wstring renderedKey;
+};
+static PanelLayerState g_pl;
+
+struct PanelCardData {
+    std::wstring key;
+    std::wstring name;
+    std::vector<std::wstring> glyphs;
+};
+
+static bool PanelDcMatchesKey(wux::DependencyObject const& node, std::wstring const& key) {
+    try {
+        auto fe = node.try_as<wux::FrameworkElement>();
+        if (!fe) return false;
+        auto dc = fe.DataContext();
+        if (!dc) return false;
+        if (ClassOfObj(dc) != L"StartMenu.AllAppsGroupViewModel") return false;
+        return KeyFromGroupVmAbi(winrt::get_abi(dc)) == key;
+    } catch (...) { return false; }
+}
+
+// 从开始菜单视觉树定位"展开面板"锚点：UniversalTileContainer 子树内、DataContext 匹配 key 的 GridView。
+static PanelLayerInfo FindPanelLayerInfo(std::wstring const& key) {
+    PanelLayerInfo out;
+    if (key.empty()) return out;
+    wux::DependencyObject root{nullptr};
+    try {
+        auto content = wux::Window::Current().Content();
+        if (content) root = content.try_as<wux::DependencyObject>();
+    } catch (...) { return out; }
+    if (!root) return out;
+    std::string wantTitle = W2U8(CurrentDisplayNameFor(key));
+    struct F { wux::DependencyObject n; int d; };
+    std::vector<F> st;
+    st.push_back({root, 0});
+    int visited = 0;
+    while (!st.empty() && visited < 2600) {
+        F f = st.back();
+        st.pop_back();
+        visited++;
+        std::wstring cls = ClassOfObj(f.n);
+        if (cls == L"StartMenu.UniversalTileContainer") {
+            std::vector<std::pair<wux::DependencyObject, int>> q;
+            q.push_back({f.n, 0});
+            size_t qi = 0;
+            int lim = 0;
+            bool keyOk = false;
+            wuxc::GridView gv{nullptr};
+            wuxc::TextBlock tb{nullptr};
+            while (qi < q.size() && lim < 420) {
+                auto node = q[qi].first;
+                int d = q[qi].second;
+                qi++;
+                lim++;
+                if (!keyOk && PanelDcMatchesKey(node, key)) keyOk = true;
+                if (!gv) {
+                    try {
+                        auto g = node.try_as<wuxc::GridView>();
+                        if (g && g.ItemsSource()) gv = g;
+                    } catch (...) {}
+                }
+                if (!tb) {
+                    try {
+                        auto t = node.try_as<wuxc::TextBlock>();
+                        if (t && !wantTitle.empty() && W2U8(std::wstring(t.Text())) == wantTitle) tb = t;
+                    } catch (...) {}
+                }
+                if (d < 12) {
+                    int n = 0;
+                    try { n = wuxm::VisualTreeHelper::GetChildrenCount(node); } catch (...) { n = 0; }
+                    for (int i = 0; i < n; i++) {
+                        try { auto ch = wuxm::VisualTreeHelper::GetChild(node, i); if (ch) q.push_back({ch, d + 1}); } catch (...) {}
+                    }
+                }
+            }
+            if (keyOk && gv) {
+                wux::DependencyObject par{nullptr};
+                try { par = wuxm::VisualTreeHelper::GetParent(gv); } catch (...) {}
+                auto host = par ? par.try_as<wux::FrameworkElement>() : nullptr;
+                if (host && host.try_as<wuxc::Grid>()) {
+                    out.found = true;
+                    out.grid = gv;
+                    out.host = host;
+                    out.title = tb;
+                    Log(L"[nav] panel anchors found key=%ls host=%p grid=%p title=%d", key.c_str(), winrt::get_abi(host), winrt::get_abi(gv), tb ? 1 : 0);
+                    return out;
+                }
+            }
+            continue;
+        }
+        if (f.d < 14) {
+            int n = 0;
+            try { n = wuxm::VisualTreeHelper::GetChildrenCount(f.n); } catch (...) { n = 0; }
+            for (int i = n - 1; i >= 0; i--) {
+                try {
+                    auto ch = wuxm::VisualTreeHelper::GetChild(f.n, i);
+                    if (ch) st.push_back({ch, f.d + 1});
+                } catch (...) {}
+            }
+        }
+    }
+    return out;
+}
+
+static wux::FrameworkElement MakeSubCategoryCard(std::wstring const& childKey, std::wstring const& name, std::vector<std::wstring> const& glyphs) {
+    wuxc::StackPanel outer;
+    outer.Spacing(4);
+    wuxc::Border card;
+    card.Width(120);
+    card.Height(120);
+    card.CornerRadius(wux::CornerRadius{10, 10, 10, 10});
+    card.Background(wuxm::SolidColorBrush(wui::ColorHelper::FromArgb(255, 255, 255, 255)));
+    card.BorderBrush(wuxm::SolidColorBrush(wui::ColorHelper::FromArgb(36, 0, 0, 0)));
+    card.BorderThickness(wux::Thickness{1, 1, 1, 1});
+
+    wuxc::Grid g;
+    for (int c = 0; c < 2; c++) {
+        wuxc::ColumnDefinition cd;
+        cd.Width(wux::GridLength(1, wux::GridUnitType::Star));
+        g.ColumnDefinitions().Append(cd);
+        wuxc::RowDefinition rd;
+        rd.Height(wux::GridLength(1, wux::GridUnitType::Star));
+        g.RowDefinitions().Append(rd);
+    }
+    for (int i = 0; i < 4; i++) {
+        wuxc::Border slot;
+        slot.Margin(wux::Thickness{6, 6, 6, 6});
+        slot.CornerRadius(wux::CornerRadius{6, 6, 6, 6});
+        slot.Background(wuxm::SolidColorBrush(wui::ColorHelper::FromArgb(255, 238, 238, 240)));
+        wuxc::TextBlock tb;
+        tb.FontSize(15);
+        tb.HorizontalAlignment(wux::HorizontalAlignment::Center);
+        tb.VerticalAlignment(wux::VerticalAlignment::Center);
+        tb.Foreground(wuxm::SolidColorBrush(wui::ColorHelper::FromArgb(255, 70, 70, 70)));
+        tb.Text(i < (int)glyphs.size() ? glyphs[i] : L"");
+        slot.Child(tb);
+        wuxc::Grid::SetRow(slot, i / 2);
+        wuxc::Grid::SetColumn(slot, i % 2);
+        g.Children().Append(slot);
+    }
+    card.Child(g);
+
+    wuxc::TextBlock label;
+    label.Text(name);
+    label.FontSize(13);
+    label.HorizontalAlignment(wux::HorizontalAlignment::Center);
+    label.TextTrimming(wux::TextTrimming::CharacterEllipsis);
+    label.MaxWidth(120);
+
+    outer.Children().Append(card);
+    outer.Children().Append(label);
+
+    try {
+        card.Tapped([childKey](wf::IInspectable const&, wuxi::TappedRoutedEventArgs const&) {
+            PanelLayerEnter(childKey);
+        });
+        card.ContextRequested([childKey](wux::UIElement const& sender, wuxi::ContextRequestedEventArgs const& args) {
+            try {
+                args.Handled(true);
+                auto fe = sender.try_as<wux::FrameworkElement>();
+                if (!fe) return;
+                wf::Point pt{0, 0};
+                try { args.TryGetPosition(fe, pt); } catch (...) {}
+                auto k = childKey;
+                PostUi([fe, pt, k]() { ShowCardMenu(fe, pt, k, L""); });
+            } catch (...) { LogUnknownException(__LINE__); }
+        });
+    } catch (...) { LogUnknownException(__LINE__); }
+    return outer;
+}
+
+static void PanelLayerApply() {
+    if (!g_pl.attached || !g_pl.grid) return;
+    std::wstring cur, root;
+    bool canBack = false;
+    std::wstring curName;
+    std::vector<PanelCardData> cardData;
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+        cur = PanelNavCurrent(g_nav);
+        root = g_nav.rootKey;
+        canBack = PanelNavCanGoBack(g_nav);
+        if (cur.empty()) return;
+        curName = CurrentDisplayNameFor(cur);
+        for (auto const& ck : ChildKeysOf(g_cfg, cur)) {
+            PanelCardData cd;
+            cd.key = ck;
+            cd.name = CurrentDisplayNameFor(ck);
+            for (AppId id : DesiredAppIdsForLocked(ck)) {
+                if (cd.glyphs.size() >= 4) break;
+                auto const* e = g_appRegistry.FindById(id);
+                if (!e || !e->present || e->name.empty()) continue;
+                cd.glyphs.push_back(e->name.substr(0, 1));
+            }
+            cardData.push_back(std::move(cd));
+        }
+    }
+    try { if (g_pl.title) g_pl.title.Text(curName); } catch (...) { LogUnknownException(__LINE__); }
+    try { g_pl.backBtn.Visibility(canBack ? wux::Visibility::Visible : wux::Visibility::Collapsed); } catch (...) { LogUnknownException(__LINE__); }
+    try {
+        g_pl.cards.Children().Clear();
+        for (auto const& cd : cardData) g_pl.cards.Children().Append(MakeSubCategoryCard(cd.key, cd.name, cd.glyphs));
+        g_pl.layer.Visibility((cardData.empty() && !canBack) ? wux::Visibility::Collapsed : wux::Visibility::Visible);
+        if (g_pl.marginSaved) {
+            double extra = cardData.empty() ? 0.0 : kCardRowH;
+            g_pl.grid.Margin(wux::Thickness{g_pl.origMargin.Left, g_pl.origMargin.Top + extra, g_pl.origMargin.Right, g_pl.origMargin.Bottom});
+        }
+    } catch (...) { LogUnknownException(__LINE__); }
+
+    // ItemsSource: root -> restored native source; child -> that child's hidden group Apps
+    try {
+        if (cur == root) {
+            if (g_pl.swapped && g_pl.savedSource) {
+                g_pl.grid.ItemsSource(g_pl.savedSource);
+                g_pl.swapped = false;
+                Log(L"[nav] items restored to root source");
+            }
+        } else {
+            wf::IInspectable childApps{nullptr};
+            {
+                std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+                auto it = g_customGroups.find(cur);
+                if (it != g_customGroups.end() && it->second && g_getApps) {
+                    void* raw = nullptr;
+                    if (g_getApps(winrt::get_abi(it->second), &raw) == 0 && raw) winrt::attach_abi(childApps, raw);
+                }
+            }
+            if (childApps) {
+                if (!g_pl.swapped) {
+                    g_pl.savedSource = g_pl.grid.ItemsSource();
+                    g_pl.swapped = true;
+                }
+                g_pl.grid.ItemsSource(childApps);
+                Log(L"[nav] items switched to child App list key=%ls", cur.c_str());
+            } else {
+                Log(L"[nav] child group Apps unavailable key=%ls", cur.c_str());
+            }
+        }
+    } catch (hresult_error const& e) {
+        Log(L"[nav] items switch hresult 0x%08X", (unsigned)e.code().value);
+    } catch (...) { LogUnknownException(__LINE__); }
+    g_pl.renderedKey = cur;
+    size_t glyphTotal = 0;
+    for (auto const& cd : cardData) glyphTotal += cd.glyphs.size();
+    Log(L"[nav] apply cur=%ls depth=%d cards=%d glyphs=%d canBack=%d", cur.c_str(), (int)PanelNavDepth(g_nav), (int)cardData.size(), (int)glyphTotal, canBack ? 1 : 0);
+}
+
+static void PanelLayerDetachUi() {
+    try {
+        if (g_pl.grid) {
+            if (g_pl.swapped && g_pl.savedSource) { g_pl.grid.ItemsSource(g_pl.savedSource); }
+            if (g_pl.marginSaved) g_pl.grid.Margin(g_pl.origMargin);
+        }
+        if (g_pl.title && g_pl.titleSaved) g_pl.title.Text(g_pl.origTitle);
+        if (g_pl.hostGrid && g_pl.layer) {
+            auto kids = g_pl.hostGrid.Children();
+            void* labi = winrt::get_abi(g_pl.layer);
+            for (uint32_t i = kids.Size(); i > 0; i--) {
+                auto k = kids.GetAt(i - 1);
+                if (k && winrt::get_abi(k) == labi) kids.RemoveAt(i - 1);
+            }
+        }
+    } catch (...) { LogUnknownException(__LINE__); }
+    g_pl = PanelLayerState{};
+    Log(L"[nav] layer detached");
+}
+
+static void PanelLayerEnter(std::wstring const& childKey) {
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+        if (!PanelNavPush(g_nav, g_cfg, childKey)) { Log(L"[nav] enter rejected child=%ls", childKey.c_str()); return; }
+        Log(L"[nav] enter child=%ls depth=%d", childKey.c_str(), (int)PanelNavDepth(g_nav));
+    }
+    // 延迟到当前输入事件处理结束之后再改视觉树（在 Tapped 处理器内同步改 ItemsSource/子元素会触发 XAML 重入崩溃）
+    PostUi([]() { PanelLayerApply(); VisualPass(); });
+}
+
+static void PanelLayerBack() {
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+        if (!PanelNavBack(g_nav, g_cfg)) { Log(L"[nav] back rejected (already at root)"); return; }
+        Log(L"[nav] back -> %ls depth=%d", PanelNavCurrent(g_nav).c_str(), (int)PanelNavDepth(g_nav));
+    }
+    PostUi([]() { PanelLayerApply(); VisualPass(); });
+}
+
+static void PanelLayerTick() {
+    if (g_state.load(std::memory_order_acquire) != (int)DllState::Running) return;
+    bool navActive = false;
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+        navActive = g_nav.active;
+    }
+    if (!navActive) {
+        if (g_pl.attached) PanelLayerDetachUi();
+        return;
+    }
+    if (!g_menuVisible) {
+        if (g_pl.attached) PanelLayerDetachUi();
+        {
+            std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+            PanelNavReset(g_nav);
+        }
+        Log(L"[nav] panel closed -> nav reset");
+        return;
+    }
+    if (g_pl.attached) {
+        std::wstring cur;
+        {
+            std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+            cur = PanelNavCurrent(g_nav);
+        }
+        if (cur.empty()) return;
+        if (g_pl.refreshPending || cur != g_pl.renderedKey) {
+            g_pl.refreshPending = false;
+            PanelLayerApply();
+        }
+        return;
+    }
+    std::wstring rootKey;
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+        rootKey = g_nav.rootKey;
+    }
+    if (rootKey.empty()) return;
+    PanelLayerInfo info = FindPanelLayerInfo(rootKey);
+    if (!info.found) return;
+
+    wuxc::StackPanel layer;
+    layer.Orientation(wuxc::Orientation::Horizontal);
+    layer.HorizontalAlignment(wux::HorizontalAlignment::Center);
+    layer.VerticalAlignment(wux::VerticalAlignment::Top);
+    layer.Margin(wux::Thickness{0, 8, 0, 0});
+    layer.Spacing(10);
+    wuxc::Button back;
+    back.Width(36);
+    back.Height(36);
+    back.VerticalAlignment(wux::VerticalAlignment::Center);
+    back.Visibility(wux::Visibility::Collapsed);
+    wuxc::FontIcon fi;
+    fi.FontFamily(wuxm::FontFamily(L"Segoe Fluent Icons"));
+    fi.Glyph(L"\uE72B");
+    fi.FontSize(14);
+    back.Content(fi);
+    back.Click([](wf::IInspectable const&, wux::RoutedEventArgs const&) { PanelLayerBack(); });
+    wuxc::StackPanel cards;
+    cards.Orientation(wuxc::Orientation::Horizontal);
+    cards.Spacing(12);
+    cards.VerticalAlignment(wux::VerticalAlignment::Center);
+    layer.Children().Append(back);
+    layer.Children().Append(cards);
+
+    auto hg = info.host.try_as<wuxc::Grid>();
+    if (!hg) { Log(L"[nav] host is not a Grid; layer skipped"); return; }
+    try { hg.Children().Append(layer); } catch (...) { LogUnknownException(__LINE__); return; }
+
+    g_pl.grid = info.grid;
+    g_pl.host = info.host;
+    g_pl.hostGrid = hg;
+    g_pl.title = info.title;
+    if (info.title) { try { g_pl.origTitle = std::wstring(info.title.Text()); g_pl.titleSaved = true; } catch (...) {} }
+    try { g_pl.origMargin = info.grid.Margin(); g_pl.marginSaved = true; } catch (...) {}
+    g_pl.layer = layer;
+    g_pl.backBtn = back;
+    g_pl.cards = cards;
+    g_pl.attached = true;
+    Log(L"[nav] layer attached root=%ls", rootKey.c_str());
+    PanelLayerApply();
+}
+
+static void PanelLayerMarkDirty() {
+    // 只置脏标记；由 Tick（UI 线程）在事件处理结束后刷新，避免在菜单/对话框回调里同步改视觉树
+    g_pl.refreshPending = true;
+}
+
+static void PanelLayerRequestRefresh() {
+    g_pl.refreshPending = true;
+    try { PanelLayerTick(); } catch (hresult_error const& e) { Log(L"[nav] refresh hresult 0x%08X", (unsigned)e.code().value); } catch (...) { LogUnknownException(__LINE__); }
 }
 
 struct HitInfo {
@@ -2799,6 +3252,14 @@ static void __cdecl FrameCtx_Hook(void* self, void* senderPtr, void* argsPtr) {
                         handled = true;
                         auto fe = hi.card;
                         auto key = hi.key;
+                        {
+                            std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+                            std::wstring cur = PanelNavCurrent(g_nav);
+                            if (g_nav.active && !cur.empty() && key == g_nav.rootKey && cur != g_nav.rootKey) {
+                                Log(L"[ctx] panel blank: NavCurrent %ls -> %ls", key.c_str(), cur.c_str());
+                                key = cur;
+                            }
+                        }
                         PostUi([fe, pt, key]() { ShowCardMenu(fe, pt, key, L""); });
                     }
                 } else if (!hit && hi.appName.empty()) {
@@ -2977,6 +3438,7 @@ static void Tick(int tick) {
     w11perf::Scope tickScope("tick.total");
     w11perf::Tick();
     InstallWindowEventsOnce();
+    PanelLayerTick();
     // 对话框打开：ShowAsync 返回时灰罩弹层可能还没创建好，此后每个 tick 重试一次，成功即停
     if (g_pendingDialogOp && !g_smokeApplied) {
         try { if (ConstrainSmokeLayer()) g_smokeApplied = true; } catch (...) { LogUnknownException(__LINE__); }
@@ -3162,6 +3624,8 @@ static void ResetRuntimeStateForInit() {
     g_implByInner.clear();
     g_dirtyKeys.clear();
     g_nativeNames.clear();
+    PanelNavReset(g_nav);
+    g_pl = PanelLayerState{};
     g_appRegistry.Clear();
     g_appVms.clear();
     g_cardTreeCache.clear();

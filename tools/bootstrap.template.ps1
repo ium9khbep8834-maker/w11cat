@@ -1,4 +1,4 @@
-# w11cat trusted installer bootstrap.
+﻿# w11cat trusted installer bootstrap.
 # This file is generated from tools/bootstrap.template.ps1 by tools/make_bootstrap.ps1.
 # It verifies a signed release manifest with the embedded public key, verifies the
 # ZIP size/SHA-256, expands it safely, checks the extracted artifacts, and only then

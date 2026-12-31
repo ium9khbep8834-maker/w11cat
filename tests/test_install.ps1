@@ -989,6 +989,25 @@ exit $LASTEXITCODE
         if ($dummy) { try { if (-not $dummy.HasExited) { Stop-Process -Id $dummy.Id -Force -ErrorAction SilentlyContinue } } catch {} }
     }
 
+    # ---- version comparison and install transition policy (downgrade guard) ----
+    Check ((Compare-W11CatVersion -A '1.2.0' -B '1.10.0') -lt 0) 'version: 1.2.0 < 1.10.0 (numeric compare)'
+    Check ((Compare-W11CatVersion -A '1.1.0' -B '1.1.0') -eq 0) 'version: 1.1.0 == 1.1.0'
+    Check ((Compare-W11CatVersion -A '2.0.0' -B '1.9.9') -gt 0) 'version: 2.0.0 > 1.9.9'
+    $threw = $false
+    try { [void](Compare-W11CatVersion -A '1.0' -B '1.0.0') } catch { $threw = $true }
+    Check $threw 'version: malformed version is rejected'
+    $t0 = Get-W11CatInstallTransition -InstalledVersion '' -TargetVersion '1.1.0'
+    Check ($t0.Kind -eq 'Install' -and $t0.Allowed) 'transition: fresh install allowed'
+    $t1 = Get-W11CatInstallTransition -InstalledVersion '1.0.1' -TargetVersion '1.1.0'
+    Check ($t1.Kind -eq 'Upgrade' -and $t1.Allowed) 'transition: older -> newer is upgrade and allowed'
+    $t2 = Get-W11CatInstallTransition -InstalledVersion '1.1.0' -TargetVersion '1.1.0'
+    Check ($t2.Kind -eq 'Reinstall' -and $t2.Allowed) 'transition: same version reinstall allowed'
+    $t3 = Get-W11CatInstallTransition -InstalledVersion '1.1.0' -TargetVersion '1.0.1'
+    Check ($t3.Kind -eq 'Downgrade' -and (-not $t3.Allowed)) 'transition: downgrade blocked by default'
+    $t4 = Get-W11CatInstallTransition -InstalledVersion 'legacy' -TargetVersion '1.1.0'
+    Check ($t4.Kind -eq 'Unknown' -and $t4.Allowed) 'transition: legacy non-semver install remains installable'
+    Check ((Compare-W11CatVersion -A '1.1.0' -B '1.0.1') -gt 0) 'version: 1.1.0 > 1.0.1'
+
     Write-Output ("INSTALL_TESTS pass=" + $script:pass + " fail=" + $script:fail)
 } finally {
     if ($watcherProc) { try { Stop-Process -Id $watcherProc.Id -Force -ErrorAction SilentlyContinue } catch {} }

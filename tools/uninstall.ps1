@@ -57,6 +57,12 @@ Line ''; Line '  ╔════════════════════
 Line '  ║            w11cat · 开始菜单分类管理  卸载程序               ║' 'Cyan'
 Line '  ╚══════════════════════════════════════════════════════════════╝' 'Cyan'
 ULog ("uninstall start installDir=" + $InstallDir)
+$installedVersion = ''
+try {
+    $mk = Read-InstallMarker -InstallDir $InstallDir
+    if ($null -ne $mk -and [string]$mk.version) { $installedVersion = [string]$mk.version }
+} catch {}
+if ($installedVersion) { Line ('        已安装版本：v' + $installedVersion) 'DarkGray' }
 
 # ---------- 1. 停止常驻进程（卸载前闸门：任何破坏性清理之前） ----------
 # 只有经身份确认属于本安装的 watcher 才会被结束；枚举/复核/停止请求/退出确认失败
@@ -169,6 +175,7 @@ if ($SkipSystemIntegration) {
 
 # ---------- 4. 清理数据（仅删除 w11cat 自己的文件） ----------
 Step 4 '清理配置与日志'
+$dataOutcome = '未处理'
 if ($SkipSystemIntegration) {
     Line '      · 测试隔离：跳过配置/日志清理' $C_DIM
     ULog 'skipped config/log cleanup (test isolation)'
@@ -194,7 +201,8 @@ if ($SkipSystemIntegration) {
         }
         Ok '已删除 w11cat 的配置与日志文件'
         ULog 'removed config/log files'
-    } elseif (Test-Path -LiteralPath $dataDir) { Line '      · 已保留配置与日志' $C_DIM }
+        $dataOutcome = '已删除配置与日志'
+    } elseif (Test-Path -LiteralPath $dataDir) { Line '      · 已保留配置与日志' $C_DIM; $dataOutcome = '已保留配置与日志（重装可沿用）' }
 }
 
 # ---------- 5. 删除程序文件（身份校验后只删本程序文件） ----------
@@ -273,6 +281,8 @@ if ($txnBlocked) {
 }
 Line '  卸载完成，开始菜单已恢复原生' $C_OK
 Rule 'DarkCyan'
+if ($installedVersion) { Line ('  已卸载版本：v' + $installedVersion) 'Gray' }
+Line ('  用户数据：' + $dataOutcome) 'Gray'
 Line '  按 Win 打开开始菜单即可确认（不再有自定义右键菜单）' 'Gray'
 Line ("  卸载日志：" + $uninstallLog) 'Gray'
 Line ''

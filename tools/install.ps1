@@ -3,7 +3,9 @@
     [string]$DllSource = "",
     [string]$LogDir = "",
     [switch]$NoLog,
-    [switch]$Interactive
+    [switch]$Interactive,
+    [switch]$AllowDowngrade,
+    [string]$PackageSource = ""
 )
 # ============================================================
 #  w11cat 一键部署（安全加固版）
@@ -31,9 +33,9 @@ $watchSource = Join-Path $repo 'dist\w11cat-watch.exe'
 $sumsSource = Join-Path $repo 'dist\SHA256SUMS.txt'
 $releaseJsonPath = Join-Path $repo 'release\release.json'
 $versionFile = Join-Path $repo 'VERSION'
-if (-not (Test-Path -LiteralPath $versionFile -PathType Leaf)) { throw ('安装包缺少 VERSION 文件：' + $versionFile) }
+if (-not (Test-Path -LiteralPath $versionFile -PathType Leaf)) { Fail ('安装包缺少 VERSION 文件：' + $versionFile); exit 1 }
 $version = ([System.IO.File]::ReadAllText($versionFile, [System.Text.Encoding]::UTF8)).Trim()
-if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw ('VERSION 文件格式非法：' + $version) }
+if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { Fail ('VERSION 文件格式非法：' + $version); exit 1 }
 $sourceCommit = ''
 if (-not $InstallDir) { $InstallDir = Join-Path $env:LOCALAPPDATA 'w11cat' }
 $installLogDir = ''
@@ -44,6 +46,7 @@ Line '  ║            w11cat · 开始菜单分类管理  安装程序         
 Line '  ║      原生分类卡片保留 · 右键改名/换图标/增删应用/自定义分类  ║' 'DarkCyan'
 Line '  ╚══════════════════════════════════════════════════════════════╝' 'Cyan'
 Line ('        版本 ' + $version + '   ·   ' + (Get-Date -Format 'yyyy-MM-dd HH:mm') + '   ·   ' + $(if ($Unattended) { '全自动安装' } else { '交互安装' })) $C_DIM
+if ($PackageSource) { Line ('        下载源 ' + $PackageSource) $C_DIM } else { Line '        安装包：本地目录' $C_DIM }
 
 try {
     # ---------- 1. 来源完整性 / 签名策略 / 环境检查 ----------
@@ -98,6 +101,8 @@ try {
     $resolvedInstallDir = Resolve-SafeLocalPath -Path $InstallDir
     if (-not $resolvedInstallDir) { throw ("安装目录必须是本机绝对路径且不含 .. 等非法片段：" + $InstallDir) }
     $InstallDir = $resolvedInstallDir
+    $existingMarker = $null
+    $installTransition = $null
     if (Test-Path -LiteralPath $InstallDir) {
         if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) { throw "安装目录路径已被文件占用：$InstallDir" }
         $existingMarker = Read-InstallMarker -InstallDir $InstallDir
@@ -123,11 +128,28 @@ try {
     } else {
         New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     }
+    if ($null -ne $existingMarker) {
+        $installedVersion = [string]$existingMarker.version
+        $installTransition = Get-W11CatInstallTransition -InstalledVersion $installedVersion -TargetVersion $version
+        if ($installTransition.Kind -eq 'Downgrade' -and -not $AllowDowngrade) {
+            throw ("检测到已安装更高版本 v" + $installedVersion + "，当前安装包为 v" + $version + "；默认阻止降级。如确需降级请显式加 -AllowDowngrade（风险自担，用户配置会保留）。")
+        }
+        if ($installTransition.Kind -eq 'Downgrade' -and $AllowDowngrade) {
+            Warn ("已显式允许降级：v" + $installedVersion + " -> v" + $version)
+        } elseif ($installTransition.Kind -eq 'Upgrade') {
+            Ok ("检测到旧版本 v" + $installedVersion + "，将升级到 v" + $version + "（用户配置保留）")
+        } elseif ($installTransition.Kind -eq 'Reinstall') {
+            Ok ("检测到同版本 v" + $version + "，执行同版本重装（保留用户配置）")
+        } else {
+            Line ("      · 既有安装版本不可比较（'" + $installedVersion + "'），按升级流程继续") $C_DIM
+        }
+        Write-InstallLog -Dir (Join-Path $InstallDir 'logs') -Message ("existing install version=" + $installedVersion + " target=" + $version + " transition=" + $installTransition.Kind)
+    }
     $aclResult = Protect-InstallDirectory -Path $InstallDir
     if ($aclResult.Changed) { Ok '安装目录存在宽泛写入权限，已收紧为当前用户/SYSTEM/Administrators' }
     else { Ok '安装目录 ACL 检查通过（无其他用户可写权限）' }
     $installLogDir = Join-Path $InstallDir 'logs'
-    Write-InstallLog -Dir $installLogDir -Message ("install start version=" + $version + " commit=" + $sourceCommit + " target=" + $InstallDir)
+    Write-InstallLog -Dir $installLogDir -Message ("install start version=" + $version + " commit=" + $sourceCommit + " target=" + $InstallDir + " source=" + $(if ($PackageSource) { $PackageSource } else { 'local-package' }))
 
     # ---------- 3. 计划任务所有权预检查 ----------
     Step 3 '检查已有计划任务'
@@ -425,6 +447,12 @@ try {
     Rule 'DarkCyan'
     Line '  安装完成' $C_OK
     Rule 'DarkCyan'
+    Line '  安装摘要：' 'White'
+    Line ('    版本：v' + $version + '    安装目录：' + $InstallDir) 'Gray'
+    Line ('    下载源：' + $(if ($PackageSource) { $PackageSource } else { '本地安装包' })) 'Gray'
+    Line ('    文件校验：通过（SHA-256；源码提交 ' + $sourceCommit + '）') 'Gray'
+    Line ('    注入器：' + $(if ($watchOk) { '已启动并确认运行（pid=' + $watchPid + '）' } else { '未确认运行，请查看日志' })) 'Gray'
+    Line ('    开始菜单注入：' + $(if ($injected -gt 0) { '成功（' + $injected + ' 个宿主进程）' } else { '当前未检测到已注入宿主（打开开始菜单后自动补注入）' })) 'Gray'
     Line '  怎么用：' 'White'
     Line '    1. 按 Win 打开开始菜单，右下角切到「视图：类别」' 'Gray'
     Line '    2. 右键分类卡片（或卡片里的磁贴）' 'Gray'
@@ -434,10 +462,14 @@ try {
     Line ("    powershell -ExecutionPolicy Bypass -File `"" + (Join-Path $InstallDir 'uninstall.ps1') + "`"") 'Gray'
     Line '  日志：' 'White'
     if ($logEnabled) { Line ("    " + (Join-Path $finalLogDir 'w11cat.log')) 'Gray' }
-    else { Line '    已关闭（如需开启，重跑安装并加 -Interactive 或去掉 -NoLog）' 'Gray' }
+    else { Line '    日志已关闭（重跑安装可开启）' 'Gray' }
     Line ''
 } catch {
     Fail ("安装终止：" + $_.Exception.Message)
-    if ($installLogDir) { Write-InstallLog -Dir $installLogDir -Message ("install FAILED: " + $_.Exception.Message) }
+    if ($installLogDir) {
+        Write-InstallLog -Dir $installLogDir -Message ("install FAILED: " + $_.Exception.Message)
+        Line ("      安装日志：" + (Join-Path $installLogDir 'install.log')) 'Gray'
+    }
+    Line '      未完成的文件部署已回滚（如有）；用户配置未改动。处理后可直接重跑安装命令。' 'Gray'
     exit 1
 }

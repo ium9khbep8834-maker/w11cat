@@ -276,7 +276,7 @@ try {
     Write-Host ''
     Write-Info '正在启动安装程序（固定路径 tools\install.ps1）...'
     Write-Host ''
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $verified.Installer
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $verified.Installer -PackageSource $verified.Source
     $code = $LASTEXITCODE
     if ($null -eq $code) { $code = 0 }
     $ExitCode = [int]$code

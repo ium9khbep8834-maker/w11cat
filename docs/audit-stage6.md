@@ -136,3 +136,24 @@ README 一键命令（CMD 粘贴，内联逻辑只做下载 + 固定哈希校验
 
 - 工具链与测试先落盘；正式 `dist/` 更新、最终 `sourceCommit` 绑定与 `verify_release.ps1` 通过将在最终构建提交（阶段 6.6 收尾）完成，避免中间提交出现“新脚本装旧包”。
 - 当前构建：DLL 967680 字节 `82e6997e364c8bb1bb5c1fc2326cfcecead364a2258d17c925ef21d93ce8995d`（构建于 6.2 工具链；最终提交会重新构建并记录最终哈希）。
+
+## 4. 阶段 6.3 多源下载、升级/降级与安装体验
+
+### 4.1 多源下载与失败切换（bootstrap）
+
+- 下载源顺序由发布元数据固定为：已配置国内镜像（当前 **0 个，尚未部署**）→ GitHub 固定版本 raw 路径 `https://raw.githubusercontent.com/ium9khbep8834-maker/w11cat/v<版本>/dist`。
+- 每个源最多尝试 2 次；依次验证清单签名、清单字段、ZIP 大小与 SHA-256、ZIP 结构、解压后二进制与 `release.json`；任一校验不通过仅淘汰该源，绝不降低校验强度；所有源失败则停止并清理临时目录。
+- 仅允许 `https://` 或本地测试用 `file:///` 源；拒绝明文 `http://`、未知代理、TLS 降级；下载使用系统自带 `curl.exe`（`--proto =https,file --proto-redir =https`），无 Invoke-Expression。
+- 国内镜像现状：**未部署**。本机环境经本地代理访问 GitHub raw 成功（`curl` 200），但不等同于中国大陆独立网络节点验证；镜像部署列为外部依赖，README 不写入任何虚构镜像地址。多源框架与失败切换已用本地 mock 源（不可达源、坏版本源）实测。
+
+### 4.2 升级 / 降级 / 卸载
+
+- 安装器读取已安装 `install.json` 的版本，使用纯函数 `Compare-W11CatVersion` / `Get-W11CatInstallTransition` 判定：全新安装 / 升级 / 同版本重装 / 降级。
+- 降级默认阻断（`Downgrade ... blocked by default`），需要显式 `-AllowDowngrade` 才允许并给出警告；并发/失败部署仍走既有事务回滚与恢复。
+- 安装器新增 `-PackageSource` 只作展示与日志（bootstrap 传入已验证源），输出安装摘要：版本、安装目录、下载源、SHA-256 校验与源码提交、注入器状态、宿主注入结果、日志/卸载入口；失败时输出日志路径并提示未完成部署已回滚、用户配置未改动。
+- 卸载输出已安装版本、用户数据保留/删除结果；数据策略保持不变（交互询问或 `-Unattended` + `-KeepData`）。
+- 新增测试：安装测试 417 项（+10 版本比较/降级策略）。
+
+### 4.3 测试结果（6.3 后）
+
+`UNIT 378 / SECURITY 43 / RELEASE_TRUST 37 / WATCHER 4 / BOOTSTRAP 42 / INSTALL 417 / LIFECYCLE PASS / ALL_TESTS_PASSED`。

@@ -1,4 +1,4 @@
-# w11cat shared security helpers (Windows PowerShell 5.1 compatible)
+﻿# w11cat shared security helpers (Windows PowerShell 5.1 compatible)
 # Used by install/uninstall/inject/watch scripts and the test suite.
 
 function Get-FileSha256Hex {
@@ -1745,4 +1745,42 @@ function Wait-W11CatWatcherReady {
         Start-Sleep -Milliseconds 200
     } while ((Get-Date) -lt $deadline)
     return [pscustomobject]@{ Ok = $false; Reason = $lastReason; State = $null }
+}
+
+function Compare-W11CatVersion {
+    param(
+        [Parameter(Mandatory=$true)][string]$A,
+        [Parameter(Mandatory=$true)][string]$B
+    )
+    if ($A -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "invalid version: $A" }
+    if ($B -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "invalid version: $B" }
+    $pa = $A.Split('.') | ForEach-Object { [int]$_ }
+    $pb = $B.Split('.') | ForEach-Object { [int]$_ }
+    for ($i = 0; $i -lt 3; $i++) {
+        if ($pa[$i] -lt $pb[$i]) { return -1 }
+        if ($pa[$i] -gt $pb[$i]) { return 1 }
+    }
+    return 0
+}
+
+function Get-W11CatInstallTransition {
+    param(
+        [string]$InstalledVersion = '',
+        [Parameter(Mandatory=$true)][string]$TargetVersion
+    )
+    if ($TargetVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "invalid target version: $TargetVersion" }
+    if ([string]::IsNullOrWhiteSpace($InstalledVersion)) {
+        return [pscustomobject]@{ Kind = 'Install'; Allowed = $true; Reason = 'no existing installation' }
+    }
+    if ($InstalledVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+        return [pscustomobject]@{ Kind = 'Unknown'; Allowed = $true; Reason = 'existing installation has no comparable version' }
+    }
+    $cmp = Compare-W11CatVersion -A $TargetVersion -B $InstalledVersion
+    if ($cmp -gt 0) {
+        return [pscustomobject]@{ Kind = 'Upgrade'; Allowed = $true; Reason = ("upgrade " + $InstalledVersion + " -> " + $TargetVersion) }
+    }
+    if ($cmp -eq 0) {
+        return [pscustomobject]@{ Kind = 'Reinstall'; Allowed = $true; Reason = ("same-version reinstall " + $TargetVersion) }
+    }
+    return [pscustomobject]@{ Kind = 'Downgrade'; Allowed = $false; Reason = ("downgrade " + $InstalledVersion + " -> " + $TargetVersion + " blocked by default") }
 }

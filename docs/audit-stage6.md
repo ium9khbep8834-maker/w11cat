@@ -157,3 +157,99 @@ README 一键命令（CMD 粘贴，内联逻辑只做下载 + 固定哈希校验
 ### 4.3 测试结果（6.3 后）
 
 `UNIT 378 / SECURITY 43 / RELEASE_TRUST 37 / WATCHER 4 / BOOTSTRAP 42 / INSTALL 417 / LIFECYCLE PASS / ALL_TESTS_PASSED`。
+
+## 5. 阶段 6.4 CI 持续集成
+
+- 工作流定义：`ci/github-workflows/ci.yml`（内容与拟放置的 `.github/workflows/ci.yml` 一致）。
+- 触发：`push` 到 `master`、`pull_request`、`workflow_dispatch`；权限 `contents: read`；不创建 GitHub Release / tag、不上传发布资产。
+- 步骤：PowerShell 语法检查 → `tools/verify_release.ps1` 全链校验 → `tools/build_zig.ps1` 两阶段构建 → 校验 `expected_dll_hash.h` 与 CI 构建 DLL 一致 → `tests/run_tests.ps1` 全套 → 输出构建/分发哈希。
+- **实际阻塞（已尝试推送并记录原始错误）**：
+  当前维护者 OAuth 令牌 scope 为 `gist, read:org, repo`，缺 `workflow`；推送包含 `.github/workflows/ci.yml` 的提交被 GitHub 拒绝：
+  `! [remote rejected] master -> master (refusing to allow an OAuth App to create or update workflow '.github/workflows/ci.yml' without 'workflow' scope)`。
+  因此仓库未包含 `.github/workflows/`，API `actions/workflows` 为 0，**没有任何 GitHub Actions 实际运行记录**；本地测试全绿不等同于 CI 通过，未宣称 CI 成功。
+- 启用方式（维护者操作）：在 GitHub 网页 Add file 创建 `.github/workflows/ci.yml` 并粘贴 `ci/github-workflows/ci.yml`，或使用带 `workflow` scope 的令牌推送该文件；详见 `ci/github-workflows/README.md`。启用后应补充实际运行 URL 与结果。
+
+## 6. 阶段 6.5 用户文档
+
+- `README.md` 重写：面向普通用户，覆盖项目功能、支持范围、安装准备、CMD 一键安装命令（固定 `v1.1.0` bootstrap URL 与其 SHA-256）、安装流程、使用方法、应用移动/自定义分类/图标、右键菜单、更新、卸载与配置保留、日志、故障恢复、FAQ、源码构建与已知限制。
+- 该命令只下载固定版本 bootstrap 并校验其 SHA-256，不使用 `Invoke-Expression`，不依赖 GitHub Release 或浮动 `master`；bootstrap 先验签名清单，再校验 ZIP 大小/哈希，再安全解压并执行固定路径 `tools/install.ps1`。
+- 未写入任何虚构国内镜像地址；明确说明镜像尚未上线，GitHub raw 为主备用、GitHub 官方 Contents API 为次级备用。
+- `SECURITY.md` 同步当前支持版本 1.1.x、离线签名清单信任边界、签名私钥与镜像/CI 限制。
+
+## 7. 阶段 6.6 最终构建、实机与验收
+
+### 7.1 最终版本与构建
+
+| 项目 | 值 |
+|---|---|
+| 版本（`VERSION`） | `1.1.0`（唯一版本来源） |
+| 最终源码提交（`sourceCommit`） | `5c3416a7c79ec6a533f8315f8049b888666b8d27` |
+| 最终分发提交 / tag `v1.1.0` | `7b00121d4c769fc990377d5baa23531adcc638d3` |
+| 工具链 | zig 0.15.2；Windows SDK 10.0.22621.0（cppwinrt 头文件）；MinHook vendored（digest `a4fe77ec…`） |
+| DLL | 967680 字节，SHA-256 `82e6997e364c8bb1bb5c1fc2326cfcecead364a2258d17c925ef21d93ce8995d` |
+| Watcher | 439808 字节，SHA-256 `505d1967f98bd33c429cc4b725a01cf79106d91d358a544b98b9e8e4357b3035` |
+| 安装 ZIP | 860235 字节，SHA-256 `cd54a22d3b28cc269f539d6c01e0fdecdc66f3566bc33585c91db3e22eccc167` |
+| `dist/bootstrap.ps1` | 16886 字节，SHA-256 `eb5d054c0b5a4e2ee1858da3d8a4177f9d0549ce87708eee9bed8cf0429169ab` |
+| `dist/release-manifest.json` | 1292 字节，SHA-256 `ccfeba894276936c4ddcf014900e5a482b7505be116d659c3ca3818f179b959e` |
+| `dist/release-manifest.sig` | 345 字节，SHA-256 `03f20360cd00baa5f7977a2441e845547b7ce9806bb5d05bf3a6655a599285f7` |
+| `dist/SHA256SUMS.txt` | 含 DLL / watcher / bootstrap 三项，哈希 `2f0090710d60d78d8e42ebd087b778a2957b4e7b87e9c426d2460c05fbe1a445` |
+| `release/release.json` | 2696 字节，SHA-256 `6f513e4849c3125b49e59062081fb4e2ba9fca1f4a368d0d88ff1ab727b2b560` |
+| 发布公钥 | `release/public-key.xml`，SHA-256 `c3c955d1d21b964fc52ce412aca8015cbb38f26722183954ab86c52d675e2e9e`（keyId `w11cat-release-2026-rsa2048`） |
+
+- `expected_dll_hash.h` 内嵌 `82e699…` 与 dist DLL、ZIP 内 DLL 一致。
+- 可重复性：相同源码与工具链下连续两次构建得到相同 DLL（`82e699…`）与 watcher（`505d19…`）哈希（阶段 6.2/6.6 实测），未在文档中泛化为跨工具链完全可复现构建。
+- 修复的关键发布缺陷（通过远端 API 复验发现）：PowerShell 5.1 `ConvertTo-Json` 输出 CRLF，而 git 规范化为 LF，导致提交/远端清单字节与本地签名输入不一致（远端签名验证失败）。已改为生成规范 LF JSON、为 `dist/release-manifest.json`/`.sig` 标记 `-text`、并在 `verify_release.ps1` 增加无 CR 检查；复验远端 `v1.1.0` 四个分发文件哈希全部与本地一致且远端清单签名有效。
+- `tools/verify_release.ps1`：**`VERIFY_OK`，退出码 0**（覆盖 VERSION/client 元数据、dist 哈希、`expected_dll_hash.h`、公钥指纹、清单签名与字段、源列表、ZIP 结构/内容逐项哈希、bootstrap 可按模板重生、README URL/哈希/无 IEX/无 Release/master）。
+- 最终全量测试：`UNIT_TESTS pass=378 fail=0`、`SECURITY_TESTS pass=43 fail=0`、`RELEASE_TRUST_TESTS pass=37 fail=0`、`WATCHER_TESTS pass=4 fail=0`、`BOOTSTRAP_TESTS pass=42 fail=0`、`INSTALL_TESTS pass=417 fail=0`、`LIFECYCLE_TEST PASS cycles=3 immediate=1`、`ALL_TESTS_PASSED`。
+- 发布链未更新 `dist` 前的旧 `verify_release` 预期失败已解决；未删除任何检查或伪造哈希。
+
+### 7.2 实机安装/升级/卸载/重装（非管理员，Win11 26300，100% DPI 单屏）
+
+| 场景 | 结果 |
+|---|---|
+| 本地可信 bootstrap + 正式签名包：v1.0.1 → v1.1.0 升级 | 退出码 0；检测到旧版本并升级；新旧 watcher 停止/替换；事务清理；安装 `1.1.0`，DLL/watcher 哈希与 dist 一致；watcher 启动并注入 1 个宿主 |
+| 同版本重装 | 退出码 0；日志 `transition=Reinstall`；事务提交并清理 |
+| 默认降级阻断 | 修改本地包 VERSION/release.json 为 1.0.1 后运行 `install.ps1`：退出码 1，提示默认阻止降级；已安装版本仍为 1.1.0、文件未改 |
+| 卸载（`-Unattended -KeepData`） | 退出码 0；停止归属 watcher/宿主、移除计划任务、删除自有文件；用户 `config.json` 保留且哈希与备份一致；历史遗留 `.txn` 备份按阶段 1 规则保留（superseded/orphaned） |
+| 卸载后重装 | 退出码 0；安装 1.1.0，watcher 启动并注入；配置保留 |
+| **README 一键命令（真实 GitHub 源）** | 通过 `cmd /c` 执行 README 原样批处理：本环境 `raw.githubusercontent.com` TLS 握手被阻断 → 命令自动切换 GitHub 官方 Contents API 下载 bootstrap，校验固定 SHA-256 成功；bootstrap 中 raw 源失败后自动切换到 API 源，验证清单签名/大小/SHA-256 成功并安装：退出码 0，输出“下载源：https://api.github.com/.../contents/dist”，安装 1.1.0（sourceCommit `5c3416a…`），DLL/watcher 哈希一致，watcher pid 4068 启动、宿主注入成功。期间一次强制刷新 tag 缓存不一致（清单期望 860235、实际旧 ZIP 859704）被安全拒绝并自动重试，缓存稳定后通过 |
+| 100 次开始菜单打开/关闭 | 46.5s；`failOpen=0 failClose=0`，`hostOk=True`，`logBad=0` |
+| StartMenuExperienceHost 重启 | 新宿主 pid 加载 `w11cat.dll`；日志出现 `w11cat v1.1.0 attach`；注入恢复 |
+| Explorer 重启 | `EXPLORER_RESTARTED count=1`；新宿主 `injected=True running=True menuVisible=0` |
+| 开始菜单功能 | 注入后日志显示 5 原生分类 + 2 自定义分类正常扫描/规划（`nativeChanges=0`），卡片同步日志 `cat:15/0/16` 正常；卡片 4 槽/嵌套/overflow 代码未改动（阶段 4/5 已实机验证） |
+| 用户配置保护 | 所有安装/升级/重装/卸载保留操作前后 `config.json`/`settings.json` 哈希一致；测试结束保留恢复的原始配置并处于 v1.1.0 已安装状态 |
+
+### 7.3 分发与信任链最终状态
+
+- 一键命令：见 `README.md`「一键安装」；固定 `v1.1.0` 的 bootstrap URL（GitHub raw 主 + GitHub Contents API 备），固定 bootstrap SHA-256 `eb5d054c…`；不使用 `Invoke-Expression`、不依赖 GitHub Release/浮动分支。
+- bootstrap 内置公钥、keyId、期望版本 `1.1.0` 与源码提交 `5c3416a…`；按「已配置国内镜像（当前 0 个）→ GitHub raw → GitHub Contents API」顺序验证；每个源均必须通过签名清单/字段/大小/SHA-256/安全解压/产物一致性检查；失败仅换源不降校验，全部失败停止并清理。
+- 外部分发依赖与限制：
+  1. **国内镜像尚未部署**：`mirrors` 为空；多源框架、失败切换、超时/错误/大小/哈希/签名失败路径均通过自动化测试与本地 mock 验证；镜像地址与国内节点实测列为外部依赖，README 未虚构镜像。
+  2. **GitHub raw 在本测试网络被 TLS 层阻断**：README 命令与 bootstrap 通过 GitHub 官方 Contents API 备用源完成后进行为验证；API 未认证限额 60 次/小时/IP，且 Contents 文件读取上限约 1MB（当前 ZIP 860KB 接近上限），未来包体增大或触发限额时需使用 raw 或已部署镜像。
+  3. **GitHub Actions 未启用**：见第 5 节权限阻塞，无真实 Actions 记录；CI 定义与启用步骤位于 `ci/github-workflows/`。
+- 历史 GitHub Release v1.0.0/v1.0.1 保留但不再被安装链路使用；未创建新 Release、未恢复自动发布。
+
+### 7.4 阶段 6 提交清单（均在 `master` 并已推送）
+
+| 子阶段 | 提交 | 说明 |
+|---|---|---|
+| 6.0 | `54fd184` | 安装链路与分发架构审查报告 |
+| 6.1 | `1532da5` | 离线签名清单、公钥、bootstrap 模板/生成器、信任测试（37+42 项） |
+| 6.2 | `050dfaf` | 单一版本源、构建/发布/全链校验工具链 |
+| 6.3 | `96cb0a1` | 降级阻断、下载源感知输出、卸载摘要；安装测试 417 项 |
+| 6.4 | `7a8e2b3` | Windows CI 工作流副本与 workflow-scope 阻塞说明；移除带 Release 语义的旧 workflow |
+| 6.5 | `a94f965` / `ccd601d` / `a5e4774` / `ba8c9bc` / `f090417` | README 重写、bootstrap 哈希固定与 API 备用说明 |
+| 6.2 修正 | `5b8ccdb` / `bb15946` / `9bc1ffd` / `5c3416a` | 修复发布工具自复制、BOM、dist 归档位置、CRLF 签名字节、GitHub API 备用源 |
+| 6.2 最终产物 | `f44b5cd` → 最终 `7b00121` | 正式 v1.1.0 分发文件（最终 tag `v1.1.0` 指向 `7b00121`） |
+| 6.6 | 本文档最终提交（HEAD） | 验收报告与最终文档 |
+
+- 远端核验：`git ls-remote origin refs/heads/master refs/tags/v1.1.0` 与最终推送一致；最终 `master` 包含本报告提交；tag `v1.1.0` 固定指向分发提交 `7b00121d4c769fc990377d5baa23531adcc638d3`，其下 `dist/` 与 `release/release.json`、`VERSION` 为最终产物。
+- 说明：在最终验收过程中，因修复签名清单 CRLF 问题及补充 GitHub API 备用源，`v1.1.0` 标签在发布前被重新指向最终分发提交 `7b00121`（此前历史提交中的旧清单存在 CRLF 归一化缺陷，已修复并覆盖；未对外宣称旧标签为最终版）。
+
+### 7.5 未完成事项与已知限制（不泛化）
+
+- 国内镜像尚未部署，无中国大陆独立节点实测；GitHub raw 在当前环境仍被阻断，仅 GitHub API 备用源实测可用；同源 GitHub 仍受网络/限额约束。
+- GitHub Actions 未在 GitHub 上启用（缺 `workflow` scope），无实际 CI 运行记录；本地 `run_tests.ps1` 与 `verify_release.ps1` 全通过。
+- 二进制未做 Authenticode 代码签名；真实性依赖离线 RSA-2048 签名清单 + README 固定 bootstrap SHA-256；bootstrap 自身信任初始入口为用户执行的 README 命令与固定哈希，不是独立于仓库/网络的绝对信任锚。
+- 若未来 ZIP 超过 1MB，GitHub Contents API 备用源将无法提供该文件（会失败关闭并尝试其它源）；需 raw 或镜像。
+- 未验证：125%/150% DPI、多显示器、其他 Windows 11 build/StartMenu.dll 版本、管理员会话、其他网络环境。

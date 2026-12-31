@@ -1,4 +1,4 @@
-# w11cat 代码治理报告（进行中）
+# w11cat 代码治理报告（阶段 0–6 完成）
 
 > 本文件按任务书「实施顺序与每阶段交付」逐阶段记录：源码盘点 → 安装/进程治理 → 模型接入 → 分层 → 性能 → 安装产品化。每个阶段的代码改动与其文档在同一批提交里更新；未完成的阶段不会写成已完成。
 
@@ -284,3 +284,36 @@ watcher（`w11cat-watch.exe`）：`watch/w11cat_watch.cpp` + `sha256.h`、`injec
 - `verify_release.ps1`：1 项预期失败（watcher 内嵌新哈希 vs 未更新的 dist）；未更新 `dist/`/`release/`、未伪造哈希。
 - 阶段 5 提交：`d5dfe07`（5.0 诊断/基线）、`0affbd6`（5.1 树缓存）、`ade25e7`（5.2-A 卡片异常恢复）、`f09faf9`（5.2-B 窗口事件撤销）、`2eb0187`（5.3 启动竞态修复）、最终文档提交见 HEAD；推送 `origin/master` 并以 `git ls-remote` 核验一致。GitHub Actions 未配置/未运行，不宣称通过。
 - 完整报告见 [docs/audit-stage5.md](audit-stage5.md)。
+
+
+## 7. 阶段 6：安装产品化、可信分发与工程收尾（2026-12-31）
+
+### 7.1 安装链路与可信分发
+
+- 放弃 GitHub Release 安装路径：README 一键命令（CMD 粘贴）从固定 tag `v1.1.0` 下载 `dist/bootstrap.ps1`（GitHub raw 主备用、GitHub 官方 Contents API 次级备用），校验命令内嵌的固定 SHA-256 后以文件方式执行（不使用表达式求值执行远程内容）。
+- 新增离线 RSA-2048（PKCS#1 v1.5 + SHA-256）签名发布清单：`dist/release-manifest.json/.sig`，签名覆盖版本、源码提交、ZIP 名称/大小/SHA-256、DLL/watcher 大小/SHA-256、keyId；私钥保存在仓库外维护者目录（不入库/不分发/不入 CI），`tools/sign_release.ps1` 拒绝仓库内密钥并核对 `release/public-key.xml`；公钥指纹 `c3c955d1…`，keyId `w11cat-release-2026-rsa2048`。
+- `dist/bootstrap.ps1` 由 `tools/bootstrap.template.ps1` + `tools/make_bootstrap.ps1` 生成，内置公钥、keyId、期望版本 `1.1.0`、源码提交 `5c3416a…` 与源列表；先验清单签名（失败关闭），再校验字段（产品/版本/提交/keyId/ZIP 名/大小/哈希/二进制哈希），再下载 ZIP 校验大小/SHA-256，再安全解压（条目/单文件/总大小上限、拒绝路径穿越/绝对路径/盘符/反斜杠/符号链接/根目录外条目），再核对解压 DLL/watcher/`release.json`，最后仅执行固定路径 `w11cat-1.1.0\tools\install.ps1`。
+- 多源失败切换：顺序为已配置国内镜像（**当前 0 个，未部署**）→ GitHub raw → GitHub Contents API；每源最多 2 次；签名/字段/大小/哈希/结构/产物任一失败仅换源，不降校验；全部失败停止并清理临时目录。拒绝明文 HTTP、未知代理与 TLS 降级。
+
+### 7.2 版本/元数据/分发产物统一
+
+- 仓库根 `VERSION=1.1.0` 为唯一版本来源：`build_zig.ps1` 生成 `build/version_gen.h` 供 DLL 日志输出 `w11cat v1.1.0 attach`（无新增导出/无 ABI 改动）；`install.ps1` 读取包内 `VERSION` 并校验 `release/release.json`；`make_release.ps1` 从 `VERSION` 生成清单/ZIP/元数据；`verify_release.ps1` 校验 README 展示版本。
+- `release/release.json` 移除 GitHub Release 语义（`releaseTag`），记录 `sourceCommit`、`sourceTreeClean`、工具链、DLL/watcher 哈希、`distribution`（模式/tag/bootstrap 哈希/源/镜像/keyId）；`signature` 仅描述 Authenticode 未签名状态，不混淆离线清单签名。
+- `tools/make_release.ps1`：`-Final` 强制源码路径（src/tools/tests/VERSION）工作树干净且与 `-SourceCommit` 一致、build 与 dist 一致、`expected_dll_hash.h` 一致，并强制真实签名；生成确定 ZIP（固定时间戳）并同步到 `dist/`、`SHA256SUMS.txt`、`release.json`、bootstrap、签名清单。
+- 修复发布产物 CRLF 缺陷：PowerShell `ConvertTo-Json` 的 CRLF 被 git 归一化为 LF，导致提交/远端清单与本地签名输入不一致；改为规范 LF、`gitattributes` 的 `-text` 与 `verify_release.ps1` 无 CR 检查。修复后远端 `v1.1.0` 的 bootstrap/清单/签名/ZIP 哈希与本地一致且远端签名验证有效。
+- `tools/verify_release.ps1` 全链校验通过 `VERIFY_OK`（替代旧版仅 dist 校验），未删除检查项或伪造哈希。
+
+### 7.3 安装/升级/卸载体验与安全
+
+- 新增 `Compare-W11CatVersion` / `Get-W11CatInstallTransition` 纯函数：全新安装/升级/同版本重装/降级判定；安装器默认阻止降级（需显式 `-AllowDowngrade`），升级/重装保留用户配置。
+- 安装器输出安装摘要（版本、安装目录、下载源、SHA-256 与源码提交、注入器/注入结果、日志与卸载入口）；bootstrap 传入已验证源；卸载输出已安装版本与数据保留/删除结果。
+- 阶段 1 事务恢复/回滚、watcher 身份停止、不可确认归属文件/进程不误删等机制保持不变。
+- 测试基线提升：`UNIT 378 / SECURITY 43 / RELEASE_TRUST 37 / WATCHER 4 / BOOTSTRAP 42 / INSTALL 417 / LIFECYCLE PASS / ALL_TESTS_PASSED`；新增 `test_release_trust.ps1` 37 项、重写 `test_bootstrap.ps1` 42 项（签名/字段/篡改/密钥/大小/哈希/路径穿越/额外脚本不执行/产物不符/多源切换/失败清理/退出码透传）。
+
+### 7.4 最终构建与实机验证
+
+- 最终源码提交 `5c3416a7c79ec6a533f8315f8049b888666b8d27`；最终分发提交/标签 `v1.1.0` = `7b00121d4c769fc990377d5baa23531adcc638d3`。
+- DLL 967680B `82e6997e…`；watcher 439808B `505d1967…`（连续两次构建哈希一致）；ZIP 860235B `cd54a22d…`；bootstrap 16886B `eb5d054c…`；清单 1292B `ccfeba89…`；签名 345B `03f20360…`；`expected_dll_hash.h` 与 dist/ZIP 内 DLL 一致。
+- 实机（Win11 26300 / StartMenu 2610.22004.400.0 / 100% DPI 单屏 / 非管理员）：本地可信 bootstrap 完成 1.0.1→1.1.0 升级、同版本重装、默认降级阻断、`-Unattended -KeepData` 卸载（配置保留）、重装；100 次开关 46.5s `failOpen=0 failClose=0 logBad=0`；StartMenu 宿主与 Explorer 重启后自动注入；README 原样命令经 cmd 实际执行成功（本环境 raw TLS 被阻断→自动切换 GitHub API 备用源，校验 hash/签名/ZIP 后安装 v1.1.0，sourceCommit 与产物一致，watcher 启动并注入）；用户配置全过程保留/未改动。
+- 已知限制：国内镜像未部署（外部依赖）；GitHub raw 在当前网络被阻断，仅 API 备用实测（未认证 60 次/小时/IP，Contents 文件约 1MB 上限，当前 ZIP 860KB 接近上限）；GitHub Actions 因令牌缺 `workflow` scope 未启用（工作流副本 `ci/github-workflows/ci.yml`，无实际 Actions 运行记录）；未做 Authenticode 签名；125%/150% DPI、多显示器、其他 Windows build 未验证。
+- 详细报告：[docs/audit-stage6.md](audit-stage6.md)。阶段 6 提交：`54fd184`、`1532da5`、`050dfaf`、`96cb0a1`、`7a8e2b3`、`a94f965`、`5b8ccdb`、`ccd601d`、`f44b5cd`、`bb15946`、`a5e4774`、`ba8c9bc`、`9bc1ffd`、`5c3416a`、`f090417`、`7b00121` 及最终文档提交；远端 `origin/master` 与 `v1.1.0` 已推送并核验。

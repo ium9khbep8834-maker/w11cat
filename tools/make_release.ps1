@@ -114,9 +114,11 @@ foreach ($src in @($MirrorSources)) {
 }
 $tag = 'v' + $Version
 $githubSource = 'https://raw.githubusercontent.com/ium9khbep8834-maker/w11cat/' + $tag + '/dist'
+$githubApiSource = 'https://api.github.com/repos/ium9khbep8834-maker/w11cat/contents/dist'
 $sources = @()
 foreach ($src in @($MirrorSources)) { $sources += ([string]$src).Trim().TrimEnd('/') }
 $sources += $githubSource
+$sources += $githubApiSource
 $bootstrapPath = Join-Path $dist 'bootstrap.ps1'
 $null = & (Join-Path $PSScriptRoot 'make_bootstrap.ps1') -Version $Version -SourceCommit $SourceCommit -PublicKeyPath $PublicKeyPath -KeyId $KeyId -Sources $sources -OutPath $bootstrapPath
 if (-not (Test-Path -LiteralPath $bootstrapPath -PathType Leaf)) { throw 'bootstrap generation failed' }

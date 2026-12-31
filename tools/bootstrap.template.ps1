@@ -38,8 +38,15 @@ function Download-File {
     if (Test-Path -LiteralPath $Dest) { Remove-Item -LiteralPath $Dest -Force -ErrorAction SilentlyContinue }
     $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
     if (-not (Test-Path -LiteralPath $curl -PathType Leaf)) { $curl = 'curl.exe' }
+    $extraArgs = @()
+    if ($Url.StartsWith('https://api.github.com/')) {
+        $sep = '?'
+        if ($Url.Contains('?')) { $sep = '&' }
+        $Url = $Url + $sep + 'ref=v' + $ScriptVersion
+        $extraArgs = @('-H', 'Accept: application/vnd.github.raw', '-H', 'User-Agent: w11cat-installer')
+    }
     $curlArgs = @('-fsSL', '--proto', '=https,file', '--proto-redir', '=https',
-        '--connect-timeout', '10', '--max-time', [string]$MaxTimeSec, '-o', $Dest, $Url)
+        '--connect-timeout', '10', '--max-time', [string]$MaxTimeSec) + $extraArgs + @('-o', $Dest, $Url)
     try {
         $old = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'

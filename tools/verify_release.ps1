@@ -113,8 +113,11 @@ foreach ($s in $sources) {
 Check (-not $badSource) 'all distribution sources are https'
 $tag = 'v' + $version
 $expectedGithub = 'https://raw.githubusercontent.com/ium9khbep8834-maker/w11cat/' + $tag + '/dist'
-Check ([string]$sources[$sources.Count - 1] -eq $expectedGithub) 'last distribution source is the fixed-version GitHub raw path'
-Check (@($meta.distribution.mirrors).Count -eq ($sources.Count - 1)) 'mirror list count matches configured mirrors'
+$expectedGithubApi = 'https://api.github.com/repos/ium9khbep8834-maker/w11cat/contents/dist'
+Check ($sources.Count -ge 2) 'release.json lists GitHub raw + API fixed-version sources'
+Check ([string]$sources[$sources.Count - 2] -eq $expectedGithub) 'second-to-last source is the fixed-version GitHub raw path'
+Check ([string]$sources[$sources.Count - 1] -eq $expectedGithubApi) 'last source is the fixed-version GitHub API raw fallback'
+Check (@($meta.distribution.mirrors).Count -eq ($sources.Count - 2)) 'mirror list count matches configured mirrors (0 mirrors now)'
 
 # ZIP
 $zipName = 'w11cat-' + $version + '.zip'
@@ -187,7 +190,9 @@ if (Test-Path -LiteralPath $readmePath -PathType Leaf) {
     Check ($null -ne $cmdLine) 'README contains a one-line PowerShell install command'
     if ($cmdLine) {
         $bootUrl = 'https://raw.githubusercontent.com/ium9khbep8834-maker/w11cat/' + $tag + '/dist/bootstrap.ps1'
+        $bootApiUrl = 'https://api.github.com/repos/ium9khbep8834-maker/w11cat/contents/dist/bootstrap.ps1?ref=' + $tag
         Check ($cmdLine.Contains("`$bootUrl='" + $bootUrl + "'")) 'README install command pins the fixed-version bootstrap URL'
+        Check ($cmdLine.Contains("`$bootApi='" + $bootApiUrl + "'")) 'README install command pins the fixed-version GitHub API fallback URL'
         Check ($cmdLine.Contains("`$bootSha='" + $bootSha + "'")) 'README install command pins the exact bootstrap SHA-256'
         Check ($cmdLine -notmatch '(?i)invoke-expression|\biex\b') 'README install command does not use Invoke-Expression'
         Check ($cmdLine -notmatch '(?i)releases/download|/raw/master/|/master/') 'README install command does not use GitHub Release or floating master'

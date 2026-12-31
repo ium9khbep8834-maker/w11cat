@@ -263,8 +263,10 @@ static std::mutex g_uiSeq;   // 串行化 UI 任务投递（worker 与卸载流�
 
 // UI 线程数据（由 g_cfgMu 保护）
 static std::map<void*, std::wstring> g_customPtrToKey;     // group abi -> custom key
+static std::map<void*, std::wstring> g_customAbiHistory;   // 曾创建过的自定义组 abi -> key（重开后旧 VM 仍可识别）
 static std::map<std::wstring, wf::IInspectable> g_customGroups; // custom key -> group object
 static std::map<std::wstring, void*> g_ccImplByKey; // key -> CategoryControl 实现对象 this（OnCategoryOpened 用）
+static std::vector<void*> g_implPending;   // 模板应用时 DataContext 尚未就绪的 CategoryControl impl（延迟解析，避免重开后丢映射）
 static std::map<void*, void*> g_implByInner; // CategoryControl 内部 XAML 对象 -> 实现对象 this（由卡片元素反查）
 // 配置真正改变了应用归属的分组（cat:N / custom:id）：只有这些卡片的槽位需要修正
 static std::set<std::wstring> g_dirtyKeys;
@@ -1074,10 +1076,20 @@ static void ApplyPass() {
         if (it != g_customGroups.end()) {
             void* abi = winrt::get_abi(it->second);
             if (isRootCat && !VectorContainsAbi(vec, abi)) {
-                g_customPtrToKey.erase(abi);
-                g_customGroups.erase(it);
-                it = g_customGroups.end();
-                Log(L"[apply] root custom group '%ls' vanished from vector, recreating", groupName.c_str());
+                // 原生在开始菜单关闭/重开后重建 CategorizedGroups（换入新的原生 VM）：
+                // 优先把原有自定义组对象放回向量，保持 VM 身份稳定；否则卡片里的 impl/DataContext 会指向
+                // 被丢弃的旧 VM，重开后右键「打开分类」就会消失。
+                bool readded = false;
+                try { vec.Append(it->second); readded = VectorContainsAbi(vec, abi); } catch (...) { LogUnknownException(__LINE__); }
+                if (readded) {
+                    w11perf::Add("custom.readded", 1);
+                    Log(L"[apply] root custom group '%ls' re-appended with stable VM abi=%p", groupName.c_str(), abi);
+                } else {
+                    g_customPtrToKey.erase(abi);
+                    g_customGroups.erase(it);
+                    it = g_customGroups.end();
+                    Log(L"[apply] root custom group '%ls' vanished from vector, recreating", groupName.c_str());
+                }
             }
         }
         if (it == g_customGroups.end()) {
@@ -1087,6 +1099,8 @@ static void ApplyPass() {
             if (isRootCat) vec.Append(grp);
             g_customGroups[key] = grp;
             g_customPtrToKey[abi] = key;
+            g_customAbiHistory[abi] = key;
+            if (g_customAbiHistory.size() > 256) g_customAbiHistory.erase(g_customAbiHistory.begin());
             w11perf::Add("custom.created", 1);
             Log(L"[apply] created %ls custom group '%ls' key=%ls apps=%d abi=%p",
                 isRootCat ? L"visible" : L"hidden", groupName.c_str(), key.c_str(), (int)desired.size(), abi);
@@ -2081,6 +2095,8 @@ static std::wstring KeyFromGroupVmAbi(void* gabi) {
         std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
         auto it = g_customPtrToKey.find(gabi);
         if (it != g_customPtrToKey.end()) return it->second;
+        auto itH = g_customAbiHistory.find(gabi);
+        if (itH != g_customAbiHistory.end()) return itH->second;
     }
     int32_t cat = -1;
     if (g_getCategoryId && g_getCategoryId(gabi, &cat) == 0 && cat >= 0) return KeyForCat(cat);
@@ -2137,6 +2153,101 @@ static void RecordCcImpl(std::wstring const& key, void* self, void* cardFeAbi, w
     }
     if (isNew) Log(L"[card] impl recorded key=%ls impl=%p inner=%p cardFE=%p src=%ls", key.c_str(), self, inner, cardFeAbi, src);
 }
+// 记录一个 key 暂不可解析的 impl（OnApplyTemplate 触发时 DataContext 通常还没绑定）。
+// 待后续 DataContext 就绪后由 TryResolvePendingImpls 解析成 key -> impl 映射。
+static void RecordCcPending(void* self) {
+    if (!self) return;
+    std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+    for (void* p : g_implPending) if (p == self) return;
+    if (g_implPending.size() >= 128) g_implPending.erase(g_implPending.begin());
+    g_implPending.push_back(self);
+    Log(L"[card] impl pending impl=%p (key not ready at apply)", self);
+}
+// 尝试解析挂起的 impl：凡现在能读出 key 的，立即登记为正式映射并移出挂起列表。
+static bool TryResolvePendingImpls() {
+    std::vector<void*> list;
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+        if (g_implPending.empty()) return false;
+        list.swap(g_implPending);
+    }
+    bool any = false;
+    std::vector<void*> keep;
+    for (void* p : list) {
+        std::wstring k = KeyFromCategoryImpl(p);
+        if (!k.empty()) {
+            RecordCcImpl(k, p, nullptr, L"pending");
+            Log(L"[card] impl resolved from pending key=%ls impl=%p", k.c_str(), p);
+            any = true;
+        } else {
+            keep.push_back(p);
+        }
+    }
+    if (!keep.empty()) {
+        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+        for (void* p : keep) {
+            if (g_implPending.size() >= 128) g_implPending.erase(g_implPending.begin());
+            g_implPending.push_back(p);
+        }
+    }
+    return any;
+}
+// 根因修复（重开后「打开分类」丢失）：
+// 开始菜单关闭/重开后原生会重建并重排分类卡片控件，旧 impl 地址会被复用/改绑到别的分组
+// （诊断实测：原 custom:ta 的 impl 地址重开后 DataContext 变成了 cat:13）。
+// 因此不能信任缓存的 key->impl；按每个已知 impl 当前真实的 DataContext 整体重建映射。
+static bool RefreshCcImplMap() {
+    std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+    std::map<std::wstring, void*> rebuilt;
+    std::vector<void*> cands;
+    for (auto const& kv : g_ccImplByKey) if (kv.second) cands.push_back(kv.second);
+    for (auto const& kv : g_implByInner) if (kv.second) cands.push_back(kv.second);
+    for (void* p : cands) {
+        std::wstring k = KeyFromCategoryImpl(p);
+        if (!k.empty()) rebuilt[k] = p;
+    }
+    bool changed = (rebuilt.size() != g_ccImplByKey.size());
+    if (!changed) {
+        for (auto const& kv : rebuilt) {
+            auto it = g_ccImplByKey.find(kv.first);
+            if (it == g_ccImplByKey.end() || it->second != kv.second) { changed = true; break; }
+        }
+    }
+    if (changed) {
+        g_ccImplByKey.swap(rebuilt);
+        Log(L"[card] impl map rebuilt entries=%d", (int)g_ccImplByKey.size());
+    }
+    return changed;
+}
+// 失败诊断：描述 impl 当前指向的 inner / DataContext 状态（仅用于日志）
+static std::wstring DescribeImpl(void* impl) {
+    if (!impl) return L"impl=null";
+    wchar_t buf[320] = {};
+    if (!MemReadable((const BYTE*)impl + 8, sizeof(void*))) {
+        swprintf(buf, 320, L"impl=%p unreadable", impl);
+        return buf;
+    }
+    void* inner = *(void**)((const BYTE*)impl + 8);
+    std::wstring mod = L"-", cls = L"-", mapkey = L"-";
+    void* dcAbi = nullptr;
+    if (inner && MemReadable(inner, sizeof(void*))) {
+        void* vt = *(void**)inner;
+        HMODULE m = nullptr;
+        if (vt && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)vt, &m) && m) {
+            wchar_t path[MAX_PATH] = {};
+            if (GetModuleFileNameW(m, path, MAX_PATH)) { wchar_t* base = wcsrchr(path, L'\\'); mod = base ? base + 1 : path; }
+        }
+        try {
+            auto fe = Borrow<wux::FrameworkElement>(inner);
+            if (fe) {
+                auto dc = fe.DataContext();
+                if (dc) { dcAbi = winrt::get_abi(dc); cls = ClassOfObj(dc); mapkey = KeyFromGroupVmAbi(dcAbi); }
+            }
+        } catch (...) { cls = L"<throw>"; }
+    }
+    swprintf(buf, 320, L"impl=%p inner=%p mod=%ls dcClass=%ls dcAbi=%p mapKey=%ls", impl, inner, mod.c_str(), cls.c_str(), dcAbi, mapkey.c_str());
+    return buf;
+}
 // 「打开分类」菜单项是否可用：已记录该分类卡片的 CategoryControl 实现对象且校验通过
 static bool CanExpandCategory(std::wstring const& key) {
     if (!g_onCategoryOpened) return false;
@@ -2146,8 +2257,32 @@ static bool CanExpandCategory(std::wstring const& key) {
         auto it = g_ccImplByKey.find(key);
         if (it != g_ccImplByKey.end()) impl = it->second;
     }
-    if (!impl) return false;
+    if (!impl) {
+        // 首次映射可能缺失（模板应用时 DataContext 未就绪，且旧 impl 失效）：先整体重建映射，再解析挂起 impl
+        RefreshCcImplMap();
+        TryResolvePendingImpls();
+        {
+            std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+            auto it = g_ccImplByKey.find(key);
+            if (it != g_ccImplByKey.end()) impl = it->second;
+        }
+        if (!impl) {
+            Log(L"[card] canExpand fail key=%ls reason=no-impl pending=%d", key.c_str(), (int)g_implPending.size());
+            return false;
+        }
+    }
     if (KeyFromCategoryImpl(impl) == key) return true;
+    // impl 可能已被原生改绑到别的分类（重开开始菜单后控件重排）：整体重建映射后再取一次
+    if (RefreshCcImplMap()) {
+        void* implR = nullptr;
+        {
+            std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+            auto it = g_ccImplByKey.find(key);
+            if (it != g_ccImplByKey.end()) implR = it->second;
+        }
+        if (implR && KeyFromCategoryImpl(implR) == key) return true;
+        if (implR) impl = implR;
+    }
     // 开始菜单重开（卡片/组对象重建）后，CategoryControl 的 inner 指针可能已换绑：
     // 先按当前 inner 刷新映射再校验一次，避免误丢弃仍然有效的 impl（否则「打开分类」会消失）。
     RecordCcImpl(key, impl, nullptr, L"refresh");
@@ -2155,6 +2290,17 @@ static bool CanExpandCategory(std::wstring const& key) {
         Log(L"[card] impl refreshed key=%ls impl=%p", key.c_str(), impl);
         return true;
     }
+    // 旧 impl 已彻底失效（对象被重建）：改用挂起列表里能解析出该 key 的新 impl
+    if (TryResolvePendingImpls()) {
+        void* impl2 = nullptr;
+        {
+            std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+            auto it = g_ccImplByKey.find(key);
+            if (it != g_ccImplByKey.end()) impl2 = it->second;
+        }
+        if (impl2 && impl2 != impl && KeyFromCategoryImpl(impl2) == key) return true;
+    }
+    Log(L"[card] canExpand fail key=%ls %ls", key.c_str(), DescribeImpl(impl).c_str());
     std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
     auto it = g_ccImplByKey.find(key);
     if (it != g_ccImplByKey.end() && it->second == impl) g_ccImplByKey.erase(it);
@@ -3151,6 +3297,9 @@ static void __cdecl ApplyTpl_Hook(void* self, void* a2, void* a3) {
             }
             // Template reapplied: drop cached label/badge elements for this card.
             g_cardTreeCache.erase(k);
+        } else {
+            // 新卡片模板应用时 DataContext 往往尚未绑定：先挂起，等右键菜单/展开时再解析（重开开始菜单后靠它恢复映射）
+            RecordCcPending(self);
         }
     } catch (...) { extraScope.fail(); LogUnknownException(__LINE__); }
 }
@@ -3633,6 +3782,8 @@ static void ResetRuntimeStateForInit() {
     g_customPtrToKey.clear();
     g_customGroups.clear();
     g_ccImplByKey.clear();
+    g_implPending.clear();
+    g_customAbiHistory.clear();
     g_implByInner.clear();
     g_dirtyKeys.clear();
     g_nativeNames.clear();

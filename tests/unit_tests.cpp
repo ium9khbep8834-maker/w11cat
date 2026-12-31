@@ -20,6 +20,7 @@
 #include "watch/inject_policy.h"
 #include "rva_table.h"
 #include "runtime/lifecycle_core.h"
+#include "core/perf_stats.h"
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -911,6 +912,30 @@ static void TestLifecycleCore() {
     CHECK(CanInitialize(State::Unloaded) && CanInitialize(State::Stopped) && !CanInitialize(State::Stopping) && !CanInitialize(State::Failed), "lifecycle CanInitialize rules");
 }
 
+static void TestPerfStats() {
+    std::vector<uint32_t> empty;
+    CHECK(w11perf::PercentileUs(empty, 0.50) == 0, "perf percentile empty -> 0");
+    CHECK(w11perf::PercentileUs(empty, 0.99) == 0, "perf percentile empty p99 -> 0");
+    std::vector<uint32_t> one{42};
+    CHECK(w11perf::PercentileUs(one, 0.50) == 42, "perf percentile single p50");
+    CHECK(w11perf::PercentileUs(one, 0.95) == 42, "perf percentile single p95");
+    CHECK(w11perf::PercentileUs(one, 0.99) == 42, "perf percentile single p99");
+    std::vector<uint32_t> hundred;
+    for (uint32_t i = 1; i <= 100; i++) hundred.push_back(i);
+    // Input order must not matter.
+    std::vector<uint32_t> shuffled;
+    for (int i = 100; i >= 1; i--) shuffled.push_back((uint32_t)i);
+    CHECK(w11perf::PercentileUs(hundred, 0.50) == 50, "perf percentile 1..100 p50 nearest-rank");
+    CHECK(w11perf::PercentileUs(hundred, 0.95) == 95, "perf percentile 1..100 p95 nearest-rank");
+    CHECK(w11perf::PercentileUs(hundred, 0.99) == 99, "perf percentile 1..100 p99 nearest-rank");
+    CHECK(w11perf::PercentileUs(shuffled, 0.50) == 50, "perf percentile order independent");
+    CHECK(w11perf::PercentileUs(hundred, 0.0) == 1, "perf percentile p0 clamps to min");
+    CHECK(w11perf::PercentileUs(hundred, 1.0) == 100, "perf percentile p1 clamps to max");
+    std::vector<uint32_t> four{4, 1, 3, 2};
+    CHECK(w11perf::PercentileUs(four, 0.50) == 2, "perf percentile 4 samples p50");
+    CHECK(w11perf::PercentileUs(four, 0.95) == 4, "perf percentile 4 samples p95");
+}
+
 int main() {
     TestJson();
     TestJsonStrict();
@@ -925,6 +950,7 @@ int main() {
     TestImageLimits();
     TestCryptoAndPolicy();
     TestLifecycleCore();
+    TestPerfStats();
     printf("UNIT_TESTS pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

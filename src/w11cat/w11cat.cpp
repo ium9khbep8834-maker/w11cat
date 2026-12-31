@@ -76,6 +76,7 @@ namespace wsp = winrt::Windows::Storage::Pickers;
 namespace wst = winrt::Windows::Storage;
 
 #include "core/log.h"
+#include "core/perf.h"
 #include "platform/file_utils.h"
 #include "platform/winrt_class.h"
 #include "model/json.h"
@@ -91,6 +92,7 @@ namespace wst = winrt::Windows::Storage;
 // Rate-limited log for recoverable unknown exceptions (never fail silently,
 // but avoid flooding the log from per-frame visual-tree parsing).
 static void LogUnknownException(int line) {
+    w11perf::Add("exceptions.unknown", 1);
     static std::atomic<uint64_t> lastLogMs{0};
     static std::atomic<uint32_t> suppressed{0};
     uint64_t now = GetTickCount64();
@@ -360,6 +362,8 @@ static int32_t __stdcall GetDisplayName_Hook(void* self, void** out) {
         return g_getDisplayNameOrig ? g_getDisplayNameOrig(self, out) : (int32_t)0x80004005;
     }
     int32_t hr = g_getDisplayNameOrig(self, out);
+    w11perf::Add("hook.displayName.calls", 1);
+    w11perf::Scope hookScope("hook.displayName.extra");
     try {
         if (hr == 0 && out && *out) {
             std::wstring ov;
@@ -384,8 +388,10 @@ static int32_t __stdcall GetDisplayName_Hook(void* self, void** out) {
             }
         }
     } catch (hresult_error const& e) {
+        hookScope.fail();
         Log(L"[hook] get_DisplayName override failed 0x%08X", (unsigned)e.code().value);
     } catch (...) {
+        hookScope.fail();
         Log(L"[hook] get_DisplayName override failed (unknown exception)");
     }
     return hr;
@@ -396,6 +402,8 @@ static int32_t __stdcall GetZoomedName_Hook(void* self, void** out) {
         return g_getZoomedNameOrig ? g_getZoomedNameOrig(self, out) : (int32_t)0x80004005;
     }
     int32_t hr = g_getZoomedNameOrig(self, out);
+    w11perf::Add("hook.zoomedName.calls", 1);
+    w11perf::Scope hookScope("hook.zoomedName.extra");
     try {
         if (hr == 0 && out && *out) {
             std::wstring ov;
@@ -420,8 +428,10 @@ static int32_t __stdcall GetZoomedName_Hook(void* self, void** out) {
             }
         }
     } catch (hresult_error const& e) {
+        hookScope.fail();
         Log(L"[hook] get_ZoomedOutDisplayName override failed 0x%08X", (unsigned)e.code().value);
     } catch (...) {
+        hookScope.fail();
         Log(L"[hook] get_ZoomedOutDisplayName override failed (unknown exception)");
     }
     return hr;
@@ -473,6 +483,8 @@ static int PreserveNativeCatLocked(uintptr_t vmKey, std::wstring const& name) {
 // (model/category_model.cpp). Production only supplies Config + AppRegistry and
 // consumes the pure result; no second membership state is kept here.
 static std::vector<AppId> DesiredAppIdsForLocked(std::wstring const& key) {
+    w11perf::Scope desiredScope("desired.card");
+    w11perf::Add("desired.build.calls", 1);
     std::vector<NativeGroupSnapshot> natives;
     if (!IsCustomKey(key)) {
         int catId = CatIdFromKey(key);
@@ -499,14 +511,15 @@ static std::vector<std::wstring> PresentUniqueNamesLocked() {
     return names;
 }
 static void ReadGroupApps(void* groupAbi, std::vector<std::pair<AppId, void*>>& out) {
+    w11perf::Scope readScope("group.read");
     out.clear();
-    if (!g_getApps || !groupAbi) return;
+    if (!g_getApps || !groupAbi) { readScope.fail(); return; }
     void* appsRaw = nullptr;
-    if (g_getApps(groupAbi, &appsRaw) != 0 || !appsRaw) return;
+    if (g_getApps(groupAbi, &appsRaw) != 0 || !appsRaw) { readScope.fail(); return; }
     wf::IInspectable appsInsp{nullptr};
     winrt::attach_abi(appsInsp, appsRaw);
     auto vec = appsInsp.try_as<wfc::IVector<wf::IInspectable>>();
-    if (!vec) return;
+    if (!vec) { readScope.fail(); return; }
     uint32_t n = vec.Size();
     for (uint32_t i = 0; i < n; i++) {
         wf::IInspectable el = vec.GetAt(i);
@@ -520,13 +533,15 @@ static void ReadGroupApps(void* groupAbi, std::vector<std::pair<AppId, void*>>& 
 }
 static void SetGroupApps(void* groupAbi, std::vector<AppId> const& desired, bool keepFolders) {
     (void)keepFolders;
-    if (!g_getApps || !groupAbi) return;
+    w11perf::Scope setScope("group.set");
+    uint64_t writeOps = 0;
+    if (!g_getApps || !groupAbi) { setScope.fail(); return; }
     void* appsRaw = nullptr;
-    if (g_getApps(groupAbi, &appsRaw) != 0 || !appsRaw) return;
+    if (g_getApps(groupAbi, &appsRaw) != 0 || !appsRaw) { setScope.fail(); return; }
     wf::IInspectable appsInsp{nullptr};
     winrt::attach_abi(appsInsp, appsRaw);
     auto vec = appsInsp.try_as<wfc::IVector<wf::IInspectable>>();
-    if (!vec) return;
+    if (!vec) { setScope.fail(); return; }
 
     // 当前分组项：普通应用磁贴映射为 AppId；套件/文件夹等非磁贴对象作为不透明嵌套项保留，
     // 并按原位置（与保留磁贴之间的间隔）合并，不再一律挪到最前。
@@ -585,20 +600,24 @@ static void SetGroupApps(void* groupAbi, std::vector<AppId> const& desired, bool
         void* a = winrt::get_abi(vec.GetAt(i - 1));
         bool keep = false;
         for (auto w : wantAbis) { if (w == a) { keep = true; break; } }
-        if (!keep) vec.RemoveAt(i - 1);
+        if (!keep) { vec.RemoveAt(i - 1); writeOps++; }
     }
     for (uint32_t i = 0; i < (uint32_t)wantObjs.size(); i++) {
         if (i < vec.Size()) {
             if (winrt::get_abi(vec.GetAt(i)) == wantAbis[i]) continue;
             for (uint32_t j = vec.Size(); j > i; j--) {
-                if (winrt::get_abi(vec.GetAt(j - 1)) == wantAbis[i]) { vec.RemoveAt(j - 1); break; }
+                if (winrt::get_abi(vec.GetAt(j - 1)) == wantAbis[i]) { vec.RemoveAt(j - 1); writeOps++; break; }
             }
             vec.InsertAt(i, wantObjs[i]);
+            writeOps++;
         } else {
             vec.Append(wantObjs[i]);
+            writeOps++;
         }
     }
-    while (vec.Size() > (uint32_t)wantObjs.size()) vec.RemoveAt(vec.Size() - 1);
+    while (vec.Size() > (uint32_t)wantObjs.size()) { vec.RemoveAt(vec.Size() - 1); writeOps++; }
+    w11perf::Add("group.set.writeOps", writeOps);
+    w11perf::Add("group.set.items", wantObjs.size());
     Log(L"[apply] group %p synced -> %d items (%u apps, %u nested) (diff)", groupAbi, (int)wantObjs.size(),
         wantTiles, wantNested);
 }
@@ -647,18 +666,25 @@ static void RemoveFromVector(wfc::IVector<wf::IInspectable> const& vec, void* ab
 
 static void ApplyPass() {
     std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+    w11perf::Scope applyScope("apply.total");
     if (!g_base || !g_getCatGroups || !g_getCategoryId || !g_getApps) {
+        applyScope.fail();
+        w11perf::Add("apply.incomplete", 1);
         Log(L"[apply] incomplete snapshot: required resolver missing");
         return;
     }
     void* allApps = ReadGlobalPtr(RVA_GLOBAL_ALLAPPS);
     if (!allApps) {
+        applyScope.fail();
+        w11perf::Add("apply.incomplete", 1);
         Log(L"[apply] incomplete snapshot: AllApps global pointer unavailable");
         return;
     }
     g_lastApplyMs.store(GetTickCount64());
     void* vecRaw = nullptr;
     if (g_getCatGroups(allApps, &vecRaw) != 0 || !vecRaw) {
+        applyScope.fail();
+        w11perf::Add("apply.incomplete", 1);
         Log(L"[apply] incomplete snapshot: CategorizedGroups read failed");
         return;
     }
@@ -670,6 +696,8 @@ static void ApplyPass() {
     winrt::attach_abi(vecInsp, vecRaw);
     auto vec = vecInsp.try_as<wfc::IVector<wf::IInspectable>>();
     if (!vec) {
+        applyScope.fail();
+        w11perf::Add("apply.incomplete", 1);
         Log(L"[apply] incomplete snapshot: CategorizedGroups is not IVector<IInspectable>");
         return;
     }
@@ -689,6 +717,8 @@ static void ApplyPass() {
     bool complete = true;
     std::wstring incompleteReason;
 
+    {
+    w11perf::Scope enumScope("apply.enum");
     try {
         // ---- 1. Native categories and their tiles ----
         uint32_t n = vec.Size();
@@ -732,7 +762,7 @@ static void ApplyPass() {
                     break;
                 }
                 std::wstring cls = ClassOfObj(app);
-                if (!IsTileClass(cls)) { nestedCount++; continue; }
+                if (!IsTileClass(cls)) { nestedCount++; w11perf::Add("apply.nested_items", 1); continue; }
                 void* vmAbi = winrt::get_abi(app);
                 if (!vmAbi) {
                     complete = false;
@@ -818,16 +848,23 @@ static void ApplyPass() {
         complete = false;
         incompleteReason = L"unknown exception during app enumeration";
     }
+    } // apply.enum
 
     if (!complete) {
+        applyScope.fail();
+        w11perf::Add("apply.incomplete", 1);
         Log(L"[apply] incomplete snapshot (%ls); registry/VM map unchanged, no absence counted", incompleteReason.c_str());
         return;
     }
     if (snaps.empty()) {
+        applyScope.fail();
+        w11perf::Add("apply.incomplete", 1);
         Log(L"[apply] incomplete snapshot: no confirmable native categories; registry/VM map unchanged");
         return;
     }
     if (snapshot.apps.empty()) {
+        applyScope.fail();
+        w11perf::Add("apply.incomplete", 1);
         Log(L"[apply] incomplete snapshot: zero observed apps in %d native categories; registry/VM map unchanged", (int)snaps.size());
         return;
     }
@@ -839,8 +876,14 @@ static void ApplyPass() {
     std::set<AppId> knownBefore;
     size_t totalBefore = trial.All().size();
     for (auto const& kv : trial.All()) knownBefore.insert(kv.first);
-    RegistryUpdate ru = trial.Update(snapshot);
+    RegistryUpdate ru;
+    {
+        w11perf::Scope regScope("apply.registryUpdate");
+        ru = trial.Update(snapshot);
+    }
     if (ru.observationIds.size() != snapshot.apps.size() || ru.observationIds.size() != obsVms.size()) {
+        applyScope.fail();
+        w11perf::Add("apply.registryRejected", 1);
         Log(L"[apply] ERROR registry observationIds mismatch obs=%d apps=%d vms=%d; registry unchanged",
             (int)ru.observationIds.size(), (int)snapshot.apps.size(), (int)obsVms.size());
         return;
@@ -848,21 +891,27 @@ static void ApplyPass() {
     std::map<AppId, wf::IInspectable> newVms;
     bool mapOk = true;
     std::wstring mapErr;
-    for (size_t i = 0; i < ru.observationIds.size(); i++) {
-        AppId id = ru.observationIds[i];
-        if (id == 0) { mapOk = false; mapErr = L"observation AppId is 0"; break; }
-        AppEntry const* te = trial.FindById(id);
-        if (!te || !te->present) { mapOk = false; mapErr = L"observation AppId has no present entry"; break; }
-        if (newVms.find(id) != newVms.end()) { mapOk = false; mapErr = L"duplicate AppId for two observations"; break; }
-        if (!obsVms[i]) { mapOk = false; mapErr = L"observation VM is null"; break; }
-        if ((uintptr_t)winrt::get_abi(obsVms[i]) != snapshot.apps[i].vmKey) {
-            mapOk = false;
-            mapErr = L"observation VM ABI does not match vmKey";
-            break;
+    {
+        w11perf::Scope mapScope("apply.mapValidate");
+        for (size_t i = 0; i < ru.observationIds.size(); i++) {
+            AppId id = ru.observationIds[i];
+            if (id == 0) { mapOk = false; mapErr = L"observation AppId is 0"; break; }
+            AppEntry const* te = trial.FindById(id);
+            if (!te || !te->present) { mapOk = false; mapErr = L"observation AppId has no present entry"; break; }
+            if (newVms.find(id) != newVms.end()) { mapOk = false; mapErr = L"duplicate AppId for two observations"; break; }
+            if (!obsVms[i]) { mapOk = false; mapErr = L"observation VM is null"; break; }
+            if ((uintptr_t)winrt::get_abi(obsVms[i]) != snapshot.apps[i].vmKey) {
+                mapOk = false;
+                mapErr = L"observation VM ABI does not match vmKey";
+                break;
+            }
+            newVms.emplace(id, obsVms[i]);
         }
-        newVms.emplace(id, obsVms[i]);
+        if (!mapOk) mapScope.fail();
     }
     if (!mapOk) {
+        applyScope.fail();
+        w11perf::Add("apply.registryRejected", 1);
         Log(L"[apply] ERROR registry AppId->VM mapping invalid (%ls); registry/VM map unchanged", mapErr.c_str());
         return;
     }
@@ -910,7 +959,12 @@ static void ApplyPass() {
     std::vector<NativeGroupSnapshot> nativeSnaps;
     nativeSnaps.reserve(snaps.size());
     for (auto const& s : snaps) nativeSnaps.push_back(NativeGroupSnapshot{s.catId, s.name, s.appIds});
-    DesiredState desiredState = BuildDesiredState(g_cfg, g_appRegistry, nativeSnaps);
+    DesiredState desiredState;
+    {
+        w11perf::Scope desiredScope("desired.apply");
+        w11perf::Add("desired.build.calls", 1);
+        desiredState = BuildDesiredState(g_cfg, g_appRegistry, nativeSnaps);
+    }
     {
         static std::wstring lastPlanSig;
         std::wstring psig = L"n=" + std::to_wstring(desiredState.nativeGroups.size()) + L" c=" +
@@ -923,15 +977,21 @@ static void ApplyPass() {
     g_dirtyKeys = desiredState.dirtyKeys;
 
     // 1) Fix native group app lists (plan order parallels nativeSnaps order).
-    for (size_t si = 0; si < snaps.size(); si++) {
-        auto& s = snaps[si];
-        GroupPlan const* plan = nullptr;
-        std::wstring wantKey = KeyForCat(s.catId);
-        for (auto const& g : desiredState.nativeGroups) { if (g.key == wantKey) { plan = &g; break; } }
-        if (!plan) { Log(L"[apply] plan missing for native cat=%d; group left untouched", s.catId); continue; }
-        if (!AppListsEqual(s.appIds, plan->appIds)) {
-            Log(L"[apply] native cat=%d '%ls' apps %d -> %d", s.catId, s.name.c_str(), (int)s.appIds.size(), (int)plan->appIds.size());
-            SetGroupApps(s.abi, plan->appIds, true);
+    {
+        w11perf::Scope nativeScope("apply.syncNative");
+        for (size_t si = 0; si < snaps.size(); si++) {
+            auto& s = snaps[si];
+            GroupPlan const* plan = nullptr;
+            std::wstring wantKey = KeyForCat(s.catId);
+            for (auto const& g : desiredState.nativeGroups) { if (g.key == wantKey) { plan = &g; break; } }
+            if (!plan) { Log(L"[apply] plan missing for native cat=%d; group left untouched", s.catId); continue; }
+            if (!AppListsEqual(s.appIds, plan->appIds)) {
+                w11perf::Add("native.changed", 1);
+                Log(L"[apply] native cat=%d '%ls' apps %d -> %d", s.catId, s.name.c_str(), (int)s.appIds.size(), (int)plan->appIds.size());
+                SetGroupApps(s.abi, plan->appIds, true);
+            } else {
+                w11perf::Add("native.unchanged", 1);
+            }
         }
     }
 
@@ -941,6 +1001,7 @@ static void ApplyPass() {
             void* abi = winrt::get_abi(it->second);
             RemoveFromVector(vec, abi);
             g_customPtrToKey.erase(abi);
+            w11perf::Add("custom.deleted", 1);
             Log(L"[apply] removed custom group %ls", it->first.c_str());
             it = g_customGroups.erase(it);
         } else {
@@ -949,6 +1010,8 @@ static void ApplyPass() {
     }
 
     // 3) Ensure custom groups exist and match the plan (one plan per cfg.customs, same order).
+    {
+    w11perf::Scope customScope("apply.syncCustom");
     for (size_t ci = 0; ci < g_cfg.customs.size(); ci++) {
         std::wstring key = CustomKey(g_cfg.customs[ci].id);
         GroupPlan const* plan = nullptr;
@@ -969,11 +1032,12 @@ static void ApplyPass() {
         }
         if (it == g_customGroups.end()) {
             wf::IInspectable grp = CreateGroup(groupName, desired);
-            if (!grp) continue;
+            if (!grp) { customScope.fail(); continue; }
             void* abi = winrt::get_abi(grp);
             vec.Append(grp);
             g_customGroups[key] = grp;
             g_customPtrToKey[abi] = key;
+            w11perf::Add("custom.created", 1);
             Log(L"[apply] created custom group '%ls' key=%ls apps=%d abi=%p", groupName.c_str(), key.c_str(), (int)desired.size(), abi);
         } else {
             void* abi = winrt::get_abi(it->second);
@@ -988,11 +1052,23 @@ static void ApplyPass() {
                 }
             }
             if (!same) {
+                w11perf::Add("custom.updated", 1);
                 Log(L"[apply] refresh custom group '%ls' -> %d apps", groupName.c_str(), (int)desired.size());
                 SetGroupApps(abi, desired, false);
+            } else {
+                w11perf::Add("custom.unchanged", 1);
             }
         }
     }
+    } // apply.syncCustom
+    w11perf::Gauge("registry.present", (double)g_appRegistry.PresentCount());
+    w11perf::Gauge("registry.total", (double)g_appRegistry.All().size());
+    w11perf::Gauge("appVms.size", (double)g_appVms.size());
+    w11perf::Gauge("groups.custom", (double)g_customGroups.size());
+    w11perf::Gauge("dirty.keys", (double)g_dirtyKeys.size());
+    w11perf::Gauge("apply.last.categories", (double)snaps.size());
+    w11perf::Gauge("apply.last.apps", (double)snapshot.apps.size());
+    w11perf::Gauge("apply.last.desiredGroups", (double)(desiredState.nativeGroups.size() + desiredState.customGroups.size()));
 }
 
 // ============================================================ 视觉层（卡片标签 / 自定义图标徽标）
@@ -1063,10 +1139,16 @@ static std::vector<AppId> DesiredAppIdsFor(std::wstring const& key) {
 // ui/category_card_sync.cpp.
 static w11ui::CardSyncSnapshot CollectCardSyncSnapshot(std::wstring const& key) {
     w11ui::CardSyncSnapshot snap;
+    w11perf::Scope snapScope("card.snapshot");
     std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
-    if (g_dirtyKeys.count(key) == 0) return snap;
+    if (g_dirtyKeys.count(key) == 0) {
+        w11perf::Add("card.snapshot.notDirty", 1);
+        return snap;
+    }
     snap.dirty = true;
+    w11perf::Add("card.snapshot.dirty", 1);
     std::vector<AppId> wantIds = DesiredAppIdsFor(key);
+    w11perf::Add("card.snapshot.desiredItems", wantIds.size());
     for (AppId id : wantIds) {
         wf::IInspectable vm = VmForAppIdLocked(id);
         if (vm) {
@@ -1074,6 +1156,7 @@ static w11ui::CardSyncSnapshot CollectCardSyncSnapshot(std::wstring const& key) 
             snap.desiredIds.push_back(id);
         }
     }
+    w11perf::Add("card.snapshot.appVms", g_appVms.size());
     for (auto const& kv : g_appVms) {
         if (kv.second) snap.abiToId[winrt::get_abi(kv.second)] = kv.first;
     }
@@ -1081,10 +1164,11 @@ static w11ui::CardSyncSnapshot CollectCardSyncSnapshot(std::wstring const& key) 
 }
 
 static void UpdateCard(wux::DependencyObject cardDo) {
+    w11perf::Scope cardScope("updateCard");
     auto fe = cardDo.try_as<wux::FrameworkElement>();
-    if (!fe) return;
+    if (!fe) { w11perf::Add("updateCard.skip.noFe", 1); return; }
     auto dc = fe.DataContext();
-    if (!dc || ClassOfObj(dc) != L"StartMenu.AllAppsGroupViewModel") return;
+    if (!dc || ClassOfObj(dc) != L"StartMenu.AllAppsGroupViewModel") { w11perf::Add("updateCard.skip.nonGroup", 1); return; }
     void* abi = winrt::get_abi(dc);
     std::wstring key;
     bool isCustom = false;
@@ -1098,11 +1182,11 @@ static void UpdateCard(wux::DependencyObject cardDo) {
             isCustom = true;
         } else {
             int32_t cat = -1;
-            if (!g_getCategoryId || g_getCategoryId(abi, &cat) != 0 || cat < 0) return;
+            if (!g_getCategoryId || g_getCategoryId(abi, &cat) != 0 || cat < 0) { w11perf::Add("updateCard.skip.noCategory", 1); return; }
             key = KeyForCat(cat);
         }
         if (isCustom) {
-            if (!FindCustomByKey(key)) return;
+            if (!FindCustomByKey(key)) { w11perf::Add("updateCard.skip.missingCustom", 1); return; }
             wantName = DisplayNameForGroup(g_cfg, key, L"");
         } else {
             std::wstring fallback;
@@ -1131,11 +1215,12 @@ static void UpdateCard(wux::DependencyObject cardDo) {
         auto gfe = ch.try_as<wux::FrameworkElement>();
         if (gfe && gfe.Name() == L"RootGrid") { rootGrid = g; break; }
     }
-    if (!rootGrid) { Log(L"[card] key=%ls rootGrid missing", key.c_str()); return; }
+    if (!rootGrid) { w11perf::Add("updateCard.skip.noRootGrid", 1); Log(L"[card] key=%ls rootGrid missing", key.c_str()); return; }
     // 查找标签 TextBlock 与已有徽标
     wuxc::TextBlock label{nullptr};
     wux::FrameworkElement badge{nullptr};
     {
+        w11perf::Scope treeScope("updateCard.tree");
         std::vector<wux::DependencyObject> stack;
         int rc = 0;
         try { rc = wuxm::VisualTreeHelper::GetChildrenCount(rootGrid); } catch (...) { LogUnknownException(__LINE__); }
@@ -1159,6 +1244,7 @@ static void UpdateCard(wux::DependencyObject cardDo) {
                 try { auto ch = wuxm::VisualTreeHelper::GetChild(node, i); if (ch) stack.push_back(ch); } catch (...) { LogUnknownException(__LINE__); }
             }
         }
+        w11perf::Add("updateCard.treeVisited", visited);
     }
     if (label && !wantName.empty()) {
         try { if (label.Text() != wantName) label.Text(wantName); } catch (...) { LogUnknownException(__LINE__); }
@@ -1193,6 +1279,7 @@ static void VisualPass() {
     if (!w) return;
     auto content = w.Content();
     if (!content) return;
+    w11perf::Scope visualScope("visual.total");
     std::vector<wux::DependencyObject> stack;
     stack.push_back(content);
     int visited = 0;
@@ -1202,6 +1289,7 @@ static void VisualPass() {
         visited++;
         std::wstring cls = ClassOfObj(node);
         if (cls == L"StartMenu.CategoryControl") {
+            w11perf::Add("visual.cards", 1);
             try { UpdateCard(node); } catch (hresult_error const& e) { Log(L"[vis] UpdateCard hresult 0x%08X", (unsigned)e.code().value); } catch (...) { LogUnknownException(__LINE__); }
             continue; // 不深入卡片内部
         }
@@ -1211,6 +1299,7 @@ static void VisualPass() {
             try { auto ch = wuxm::VisualTreeHelper::GetChild(node, i); if (ch) stack.push_back(ch); } catch (...) { LogUnknownException(__LINE__); }
         }
     }
+    w11perf::Add("visual.visited", visited);
 }
 
 // ============================================================ 配置变更操作（UI 线程）
@@ -2150,7 +2239,9 @@ static void* __stdcall CreateMenuFlyout_Hook(void* out, void* a2, void* a3, void
     HookCallScope scope;
     if (!g_createMenuFlyoutOrig) return nullptr;
     if (!scope.running) return g_createMenuFlyoutOrig(out, a2, a3, a4, a5, a6, a7, a8);
+    w11perf::Add("hook.menuFlyout.calls", 1);
     void* ret = g_createMenuFlyoutOrig(out, a2, a3, a4, a5, a6, a7, a8);
+    w11perf::Scope hookScope("hook.menuFlyout.extra");
     NativeMenuCtx ctx;
     {
         std::lock_guard<std::mutex> lk(g_nativeMenuMu);
@@ -2186,8 +2277,10 @@ static void* __stdcall CreateMenuFlyout_Hook(void* out, void* a2, void* a3, void
                 }
             }
         } catch (hresult_error const& e) {
+            hookScope.fail();
             Log(L"[menu] augment failed 0x%08X %ls", (unsigned)e.code().value, e.message().c_str());
         } catch (...) {
+            hookScope.fail();
             Log(L"[menu] augment failed (unknown exception)");
         }
     }
@@ -2197,6 +2290,7 @@ static void* __stdcall CreateMenuFlyout_Hook(void* out, void* a2, void* a3, void
 // 通用：处理「磁贴网格」类控件的右键请求 —— 只登记上下文，让原生照常弹菜单，
 // 之后 CreateMenuFlyout 钩子会追加二级菜单。
 static void HandleGridCtx(wchar_t const* tag, void* argsPtr) {
+    w11perf::Scope ctxScope("hook.gridCtx");
     try {
         void* a0 = argsPtr ? *(void**)argsPtr : nullptr;
         wuxi::ContextRequestedEventArgs args{nullptr};
@@ -2220,8 +2314,12 @@ static void HandleGridCtx(wchar_t const* tag, void* argsPtr) {
             }
         }
     } catch (hresult_error const& e) {
+        ctxScope.fail();
         Log(L"[ctx] %ls hook hresult 0x%08X", tag, (unsigned)e.code().value);
-    } catch (...) { LogUnknownException(__LINE__); }
+    } catch (...) {
+        ctxScope.fail();
+        LogUnknownException(__LINE__);
+    }
 }
 
 // AllAppsControl::OnContextRequested（RVA 0xE4BF0）：展开分类后的磁贴网格右键。
@@ -2231,6 +2329,7 @@ static void __cdecl AllAppsCtx_Hook(void* self, void* senderPtr, void* argsPtr) 
         if (g_allAppsCtxOrig) g_allAppsCtxOrig(self, senderPtr, argsPtr);
         return;
     }
+    w11perf::Add("hook.allAppsCtx.calls", 1);
     HandleGridCtx(L"allapps", argsPtr);
     g_allAppsCtxOrig(self, senderPtr, argsPtr);
 }
@@ -2242,6 +2341,7 @@ static void __cdecl UnivTileCtx_Hook(void* self, void* senderPtr, void* argsPtr)
         if (g_univTileCtxOrig) g_univTileCtxOrig(self, senderPtr, argsPtr);
         return;
     }
+    w11perf::Add("hook.univTileCtx.calls", 1);
     HandleGridCtx(L"univtile", argsPtr);
     g_univTileCtxOrig(self, senderPtr, argsPtr);
 }
@@ -2274,6 +2374,9 @@ static void __cdecl SeeAllTapped_Hook(void* self, void* senderPtr, void* argsPtr
         if (g_seeAllTappedOrig) g_seeAllTappedOrig(self, senderPtr, argsPtr);
         return;
     }
+    w11perf::Add("hook.seeAllTapped.calls", 1);
+    {
+    w11perf::Scope extraScope("hook.seeAllTapped.extra");
     try {
         void* s0 = senderPtr ? *(void**)senderPtr : nullptr;
         std::wstring key = ResolveGroupKeyFromElement(s0);
@@ -2291,8 +2394,13 @@ static void __cdecl SeeAllTapped_Hook(void* self, void* senderPtr, void* argsPtr
         }
         Log(L"[label] tap on category label: key unresolved, fallback to native");
     } catch (hresult_error const& e) {
+        extraScope.fail();
         Log(L"[label] hook hresult 0x%08X", (unsigned)e.code().value);
-    } catch (...) { LogUnknownException(__LINE__); }
+    } catch (...) {
+        extraScope.fail();
+        LogUnknownException(__LINE__);
+    }
+    }
     if (g_seeAllTappedOrig) g_seeAllTappedOrig(self, senderPtr, argsPtr);
 }
 
@@ -2303,6 +2411,8 @@ static void __cdecl ApplyTpl_Hook(void* self, void* a2, void* a3) {
     HookCallScope scope;
     if (g_applyTplOrig) g_applyTplOrig(self, a2, a3);
     if (!scope.running) return;
+    w11perf::Add("hook.applyTpl.calls", 1);
+    w11perf::Scope extraScope("hook.applyTpl.extra");
     try {
         std::wstring k = KeyFromCategoryImpl(self);
         if (!k.empty()) {
@@ -2313,7 +2423,7 @@ static void __cdecl ApplyTpl_Hook(void* self, void* a2, void* a3) {
                 Log(L"[card] impl mapped key=%ls impl=%p (apply)", k.c_str(), self);
             }
         }
-    } catch (...) { LogUnknownException(__LINE__); }
+    } catch (...) { extraScope.fail(); LogUnknownException(__LINE__); }
 }
 
 static void __cdecl CategoryCtx_Hook(void* self, void* senderPtr, void* argsPtr) {
@@ -2322,7 +2432,10 @@ static void __cdecl CategoryCtx_Hook(void* self, void* senderPtr, void* argsPtr)
         if (g_ccCtxOrig) g_ccCtxOrig(self, senderPtr, argsPtr);
         return;
     }
+    w11perf::Add("hook.categoryCtx.calls", 1);
     bool handled = false;
+    {
+    w11perf::Scope extraScope("hook.categoryCtx.extra");
     try {
         void* s0 = senderPtr ? *(void**)senderPtr : nullptr;
         void* a0 = argsPtr ? *(void**)argsPtr : nullptr;
@@ -2363,8 +2476,13 @@ static void __cdecl CategoryCtx_Hook(void* self, void* senderPtr, void* argsPtr)
             }
         }
     } catch (hresult_error const& e) {
+        extraScope.fail();
         Log(L"[ctx] category hook hresult 0x%08X", (unsigned)e.code().value);
-    } catch (...) { LogUnknownException(__LINE__); }
+    } catch (...) {
+        extraScope.fail();
+        LogUnknownException(__LINE__);
+    }
+    }
     if (!handled && g_ccCtxOrig) g_ccCtxOrig(self, senderPtr, argsPtr);
 }
 
@@ -2374,7 +2492,10 @@ static void __cdecl FrameCtx_Hook(void* self, void* senderPtr, void* argsPtr) {
         if (g_frameCtxOrig) g_frameCtxOrig(self, senderPtr, argsPtr);
         return;
     }
+    w11perf::Add("hook.frameCtx.calls", 1);
     bool handled = false;
+    {
+    w11perf::Scope extraScope("hook.frameCtx.extra");
     Log(L"[ctx] frame hook self=%p senderPtr=%p argsPtr=%p", self, senderPtr, argsPtr);
     try {
         void* argsAbi = argsPtr ? *(void**)argsPtr : nullptr;
@@ -2435,8 +2556,13 @@ static void __cdecl FrameCtx_Hook(void* self, void* senderPtr, void* argsPtr) {
             }
         }
     } catch (hresult_error const& e) {
+        extraScope.fail();
         Log(L"[ctx] frame hook hresult 0x%08X", (unsigned)e.code().value);
-    } catch (...) { LogUnknownException(__LINE__); }
+    } catch (...) {
+        extraScope.fail();
+        LogUnknownException(__LINE__);
+    }
+    }
     if (!handled && g_frameCtxOrig) g_frameCtxOrig(self, senderPtr, argsPtr);
 }
 
@@ -2459,9 +2585,10 @@ static LRESULT CALLBACK CallWndProc(int code, WPARAM wp, LPARAM lp) {
 }
 static bool RunOnUiThread(HWND core, std::function<void()> task, DWORD timeoutMs) {
     std::lock_guard<std::mutex> seq(g_uiSeq);
-    if (!core || !IsWindow(core)) return false;
+    w11perf::Scope sendScope("ui.send");
+    if (!core || !IsWindow(core)) { sendScope.fail(); return false; }
     DWORD tid = GetWindowThreadProcessId(core, nullptr);
-    if (!tid) return false;
+    if (!tid) { sendScope.fail(); return false; }
     {
         std::lock_guard<std::mutex> lk(g_taskMu);
         g_uiTask = std::move(task);
@@ -2478,6 +2605,7 @@ static bool RunOnUiThread(HWND core, std::function<void()> task, DWORD timeoutMs
         std::lock_guard<std::mutex> lk(g_taskMu);
         g_uiTask = nullptr;
     }
+    if (!ok) sendScope.fail();
     return ok;
 }
 static bool IsStartCoreWindow(HWND hwnd) {
@@ -2582,6 +2710,8 @@ static bool ConstrainSmokeLayer() {
 static void Tick(int tick) {
     if (g_state.load(std::memory_order_acquire) != (int)DllState::Running) return;
     if (!g_supportedVersion) return;
+    w11perf::Scope tickScope("tick.total");
+    w11perf::Tick();
     InstallWindowEventsOnce();
     // 对话框打开：ShowAsync 返回时灰罩弹层可能还没创建好，此后每个 tick 重试一次，成功即停
     if (g_pendingDialogOp && !g_smokeApplied) {
@@ -2609,6 +2739,12 @@ static void Tick(int tick) {
     }
     if (visible || (tick % 8) == 0) {
         try { VisualPass(); } catch (hresult_error const& e) { Log(L"[tick] VisualPass hresult 0x%08X", (unsigned)e.code().value); } catch (...) { LogUnknownException(__LINE__); }
+    }
+    if (w11perf::Enabled()) {
+        w11perf::Gauge("runtime.state", (double)g_state.load(std::memory_order_acquire));
+        w11perf::Gauge("runtime.hookActive", (double)g_hookActive.load(std::memory_order_acquire));
+        w11perf::Gauge("runtime.worker", g_workerThread ? 1.0 : 0.0);
+        w11perf::Gauge("runtime.menuVisible", visible ? 1.0 : 0.0);
     }
     if ((tick % 40) == 0) {
         static int lastVisible = -1;
@@ -2694,11 +2830,13 @@ static int32_t __stdcall CatGroups_Hook(void* self, void** out) {
     HookCallScope scope;
     if (!g_getCatGroupsOrig) return (int32_t)0x80004005;
     if (!scope.running) return g_getCatGroupsOrig(self, out);
+    w11perf::Add("hook.catGroups.calls", 1);
     int32_t hr = g_getCatGroupsOrig(self, out);
+    w11perf::Scope extraScope("hook.catGroups.extra");
     static std::atomic<uint32_t> busy{0};
     if (hr >= 0 && out && busy.exchange(1) == 0) {
         if (GetTickCount64() - g_lastApplyMs.load() > 120) {
-            try { ApplyPass(); } catch (hresult_error const& e) { Log(L"[gg] apply hr 0x%08X", (unsigned)e.code().value); } catch (...) { LogUnknownException(__LINE__); }
+            try { ApplyPass(); } catch (hresult_error const& e) { extraScope.fail(); Log(L"[gg] apply hr 0x%08X", (unsigned)e.code().value); } catch (...) { extraScope.fail(); LogUnknownException(__LINE__); }
         }
         busy.store(0);
     }
@@ -2897,6 +3035,7 @@ static DWORD WINAPI WorkerMain() {
         if ((logDir + L"\\" + logName).size() > 900 || !OpenLogFile(logDir, logName)) logEnabled = false;
     }
     Log(L"==== w11cat attach pid=%lu ====", GetCurrentProcessId());
+    w11perf::Init(dataDir);
     if (settingsUnsafe) Log(L"[cfg] settings.json contains unsafe/invalid fields; defaults used for those fields");
     {
         std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
@@ -2913,6 +3052,7 @@ static DWORD WINAPI WorkerMain() {
     }
     if (!g_base) {
         Log(L"[init] StartMenu.dll not loaded or stop requested, abort");
+        w11perf::Shutdown();
         int expected = (int)DllState::Initializing;
         g_state.compare_exchange_strong(expected, (int)DllState::Unloaded);
         return 0;
@@ -2926,6 +3066,7 @@ static DWORD WINAPI WorkerMain() {
         int expected = (int)DllState::Initializing;
         if (!g_state.compare_exchange_strong(expected, (int)DllState::Running, std::memory_order_acq_rel)) {
             Log(L"[life] stop requested during init (state=%d); worker exit", expected);
+            w11perf::Shutdown();
             return 0;
         }
     }
@@ -2951,6 +3092,7 @@ static DWORD WINAPI WorkerMain() {
         }
     }
     Log(L"[life] worker loop exit");
+    w11perf::Shutdown();
     return 0;
 }
 

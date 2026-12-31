@@ -242,3 +242,14 @@ watcher（`w11cat-watch.exe`）：`watch/w11cat_watch.cpp` + `sha256.h`、`injec
 - 依赖：`w11cat → ui/category_card_sync → model/card_layout + model/startmenu_classes + platform/winrt_class + core/log + model/app_registry`，无反向依赖/环；数据所有权仍在 `w11cat.cpp` 的 `g_cfg`/`g_appRegistry`/`g_appVms`/`g_dirtyKeys`（`g_cfgMu`），UI 模块仅操作 WinRT ItemsSource。
 - 测试：`UNIT_TESTS pass=365`、security 43、watcher 4、bootstrap 6、install 407、lifecycle PASS、`ALL_TESTS_PASSED`；最终构建 DLL `846336` 字节 `05a593acc524fd6f955612af1ad808e2b523625d9df6f793593edc3faa7c8022`，watcher `439808` 字节 `2b77cce2b99c0dd8cd95edc37c1eeaf02e0e885dc910fd46334466d4ae3c9883`；实机冒烟通过（原生卡片同步日志一致、布局紧凑、自定义卡片堆叠板重新打开后完整显示、无失败日志）。`verify_release.ps1` 仍 1 项预期失败（dist 未更新，不伪造）。
 - 阶段 4 提交：P0 `732b0a7`；分层 1 `7e83e67`；分层 2 见 HEAD。
+
+## 6. 阶段 5：性能优化与长期运行稳定性治理（进行中）
+
+### 6.1 阶段 5.0：现状审查与基线测量
+
+- 新增默认关闭的可控诊断模块 `core/perf_stats.h`、`core/perf.h/.cpp`（通过 `<dataDir>\perf.enable` 开关、`perf.reset`/`perf.dump` 控制，QPC 单调计时，聚合样本与资源计数；不写逐条日志，不改变默认生产调度）。
+- 在 `w11cat.cpp`、`ui/category_card_sync.cpp`、`platform/winrt_class.cpp`、`ui/image_loader.cpp` 加入仅启用时生效的诊断打点；单元测试新增 `TestPerfStats` 13 项 → `UNIT_TESTS pass=378 fail=0`，其余 `SECURITY 43 / WATCHER 4 / BOOTSTRAP 6 / INSTALL 407 / LIFECYCLE PASS / ALL_TESTS_PASSED`。
+- 基线（Win11 26300 / StartMenu.dll 2610.22004.400.0，菜单可见稳态 60s）：`tick.total` 230 次，avg 3.70ms、P99 4.52ms、max 4.95ms（UI 忙碌约 1.42% 单核）；`visual.total` 786.3ms/min；`updateCard.tree` 275.9ms/min（79,120 节点/min，49.1 节点/卡，占 `updateCard` 70.7%）；脏卡同步 1150 次/min 全部无写入；`desired.card` 1150 次 47.2ms/min；`winrt.class_obj` 97,716 次/min 55.9ms/min；`apply.total` 57 次/min 19.85ms/min。
+- 资源基线：启动后隐藏 Private 88.0MB / WS 117.9MB / Handles 1198 / Threads 88 / GDI 1；可见稳态 86.7MB / 117.6MB / 988 / 28 / 1；使用右键菜单后 95.2MB / 129.8MB / 1034 / 24 / 44，关闭菜单 15s 后保持约 95.0MB / 129.5MB / 1031 / 23 / 44（待长时浸泡判定有界缓存或泄漏）。
+- 审查发现的主要稳定性风险：堆叠读取失败后继续部分结果（R1）、顶层 ItemsSource 清空重建异常不安全（R2）、堆叠 try_as 失败误判无堆叠（R3）、stack 缓存生命周期（R4）、重复初始化窗口事件 token 未撤销（R5）、Reset 跨线程清理 XAML 对象（R6）、GDI/内存未回落（R11）等，详见 [docs/audit-stage5.md](audit-stage5.md)；5.1 优先优化实测最大的 `UpdateCard` 视觉树扫描（P1），5.2 处理 R1~R3 等异常恢复与生命周期问题。
+- 阶段 5.0 诊断与基线提交见阶段 5 最终提交清单（最终报告中填写 SHA）；`dist/`/`release/` 未更新、未伪造发布哈希。

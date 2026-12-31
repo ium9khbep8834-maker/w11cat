@@ -1,5 +1,6 @@
 #include "ui/image_loader.h"
 #include "core/log.h"
+#include "core/perf.h"
 #include "image_limits.h"
 #include "platform/file_utils.h"
 
@@ -89,6 +90,7 @@ std::wstring ImageFileSignature(std::wstring const& path) {
 }
 
 wuxmi::SoftwareBitmapSource GetImageSource(std::wstring const& path) {
+    w11perf::Scope perfScope("image.get");
     std::wstring safe = SafeLocalPath(path, 1024);
     if (safe.empty()) return nullptr;
     std::wstring key = safe + L"|" + ImageFileSignature(safe);
@@ -106,6 +108,7 @@ wuxmi::SoftwareBitmapSource GetImageSource(std::wstring const& path) {
         src.SetBitmapAsync(sb);
         if (g_imgCache.size() >= w11img::kMaxCacheEntries) g_imgCache.clear();
         g_imgCache[key] = src;
+        w11perf::Gauge("cache.image", (double)g_imgCache.size());
         return src;
     } catch (winrt::hresult_error const& e) {
         Log(L"[icon] SetBitmapAsync failed 0x%08X", (unsigned)e.code().value);
@@ -118,4 +121,5 @@ wuxmi::SoftwareBitmapSource GetImageSource(std::wstring const& path) {
 
 void ClearImageCache() {
     g_imgCache.clear();
+    w11perf::Gauge("cache.image", 0.0);
 }

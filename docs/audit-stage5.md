@@ -1,0 +1,222 @@
+# w11cat 阶段 5：性能优化与长期运行稳定性治理
+
+- 阶段 4 基线提交：`bdb2d0c1e68f997a6b15e747a0bd4f2236787b2a`
+- 目标分支：`master`
+- 阶段 5 原则：先审查与测量，再按数据优化；不改变 Hook/RVA/ABI/MinHook、watcher、安装事务、配置 schema 与发布边界。
+
+## 一、阶段 5.0：现状审查与基线测量
+
+### 1.1 测量环境
+
+| 项目 | 值 |
+|---|---|
+| OS | Windows 11 专业版 26H2，Build 26300 |
+| StartMenu.dll | 2610.22004.400.0 |
+| 会话 | 非管理员交互会话 |
+| 显示 | 1680×1050，系统 DPI 96（100%），单活动显示输出（另有虚拟显示适配器，未用于兼容性结论） |
+| 构建 | zig 0.15.2，Windows SDK 10.0.22621.0（`tools/build_zig.ps1`，`-O2`） |
+| 配置样本 | 5 个原生分类 + 2 个自定义分类（`ai` 6 应用、`娱乐` 1 应用），共 50 个应用；`dirty keys = 5`（`cat:0`、`cat:15`、`cat:16` 及 2 个自定义） |
+| 测试包 | 本地临时包（`build/s5pkg`，DLL 与 watcher 哈希匹配），未改 `dist/` / `release/` |
+
+### 1.2 诊断实现与测量方法
+
+新增可选诊断模块（默认关闭，不改变正常路径行为）：
+
+- `src/w11cat/core/perf_stats.h`：纯统计函数 `PercentileUs`（nearest-rank），可离线单测。
+- `src/w11cat/core/perf.h/.cpp`：`NowUs()` 使用 `QueryPerformanceCounter` 单调时钟；`Scope` RAII 计时；`Record` 记录 count/fail/total/max/样本，`Add` 计数器，`Gauge` 当前值。
+- 开关：仅当 `<dataDir>\perf.enable`（`%LOCALAPPDATA%\Win11StartCategoryStudio\perf.enable`）在 worker 初始化时存在才启用；不写逐条日志。
+- 控制：`perf.reset` 重置统计（保留当前 gauge）；`perf.dump` 触发一次转储到 `<dataDir>\perf-latest.json`；worker 退出时自动转储一次。
+- 资源：进程 Private Bytes / Working Set / Handle Count / Thread Count / GDI / USER 对象通过 `K32GetProcessMemoryInfo`、`GetProcessHandleCount`、Toolhelp 线程快照、`GetGuiResources` 采集。
+- 样本上限：每个路径最多保存 200,000 个 `uint32_t` 微秒样本；count/total/max 始终精确。所有计时数值包含诊断自身开销（开启时）；优化前后使用同一套诊断代码与同一方法。
+- 默认关闭时 `Scope` 只做一次原子读取，`Record/Add/Gauge` 直接返回；发布运行不产生 perf 文件或日志。
+- 单元测试新增 `TestPerfStats` 13 项断言（空样本、单样本、1..100 的 P50/P95/P99、乱序输入、边界夹取、4 样本）。
+
+被测场景（每个场景前通过 `perf.reset` 清空统计，结束后 `perf.dump` 保存 JSON 到 `build/s5/`，未提交）：
+
+| 场景 | 说明 |
+|---|---|
+| 隐藏态 15s（启动后） | 宿主已 attach、尚未打开开始菜单；启动/预热基线 |
+| 首次打开 3s | 隐藏态 reset 后按 Win 打开菜单，统计菜单变为可见后的刷新 |
+| 可见稳态 60s | 菜单保持打开 60s，采集重复刷新 |
+| 用户移动 7s | 菜单打开后通过右键 →「将 WorkBuddy AI 移动到」→「其他」移动 1 次应用，随后 5s 菜单保持打开 |
+| 菜单关闭后隐藏 15s | 关闭菜单后，宿主内重建恢复与后台兜底刷新 |
+
+### 1.3 关键路径计时基线
+
+#### 可见稳态 60s（菜单保持打开）
+
+| 路径 | 次数 | avg (µs) | P50 | P95 | P99 | max | total (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `tick.total`（每 250ms 的 UI 工作） | 230 | 3698.17 | 3628 | 4326 | 4519 | 4950 | 850.58 |
+| `ui.send`（worker→UI 调度往返） | 230 | 3928.69 | 3855 | 4587 | 4796 | 5115 | 903.60 |
+| `visual.total`（整次 VisualPass） | 230 | 3418.59 | 3360 | 4033 | 4244 | 4336 | 786.28 |
+| `updateCard` | 1610 | 242.46 | 241 | 336 | 428 | 567 | 390.36 |
+| `updateCard.tree`（标签/徽标视觉树扫描） | 1610 | 171.38 | 175 | 224 | 301 | 456 | 275.93 |
+| `card.snapshot`（卡片快照采集） | 1610 | 37.21 | 42 | 76 | 100 | 240 | 59.92 |
+| `card.sync`（仅 dirty 卡） | 1150 | 22.05 | 23 | 35 | 47 | 228 | 25.36 |
+| `card.classify` | 1150 | 10.81 | 10 | 19 | 30 | 189 | 12.44 |
+| `card.plan` | 1150 | 4.45 | 3 | 10 | 17 | 35 | 5.11 |
+| `card.stackRead` | 920 | 3.50 | 3 | 5 | 6 | 15 | 3.22 |
+| `card.stackWrite`（检查并仅差异写入） | 920 | 0.25 | 0 | 1 | 1 | 9 | 0.23 |
+| `card.itemsWrite`（顶层 ItemsSource 写入） | 0 | - | - | - | - | - | 0 |
+| `winrt.class_obj`（`get_class_name`） | 97,716 | 0.57 | 0 | 1 | 3 | 189 | 55.87 |
+| `desired.card`（卡片路径的 `BuildDesiredState`） | 1150 | 41.04 | 38 | 61 | 78 | 215 | 47.20 |
+| `apply.total` | 57 | 348.28 | 346 | 399 | 499 | 499 | 19.85 |
+| `apply.enum`（完整快照枚举） | 57 | 148.68 | 145 | 184 | 233 | 233 | 8.48 |
+| `apply.registryUpdate`（临时副本 + `Update`） | 57 | 37.96 | 36 | 52 | 63 | 63 | 2.16 |
+| `apply.mapValidate` | 57 | 8.65 | 8 | 16 | 29 | 29 | 0.49 |
+| `apply.syncNative` | 57 | 1.75 | 2 | 2 | 2 | 2 | 0.10 |
+| `apply.syncCustom` | 57 | 13.98 | 13 | 20 | 35 | 35 | 0.80 |
+| `group.read`（每轮 2 个自定义分组） | 114 | 4.52 | 6 | 8 | 11 | 16 | 0.52 |
+| `group.set` | 0 | - | - | - | - | - | 0 |
+| `desired.apply`（ApplyPass 内 `BuildDesiredState`） | 57 | 55.81 | 54 | 74 | 121 | 121 | 3.18 |
+
+稳态计数与分布（60s）：
+
+| 指标 | 数值 |
+|---|---:|
+| VisualPass 遍历对象数 | 82,570（平均 359/次，上限 3000） |
+| 调用 `UpdateCard` 的卡片数 | 1610（7 张/次 × 230 次） |
+| `updateCard.tree` 实际访问节点数 | 79,120（平均 49.1/卡） |
+| 脏卡同步次数 / 无变化次数 | 1150 / 1150（`card.changed=0`、`card.topChanged=0`、`card.stackChanged=0`） |
+| 非脏卡 `SyncCardItems` 直接返回 | 460 |
+| `card.preview.items` / `nested` / `stackObjects` | 3910 / 1610 / 920 |
+| `stackReadItems` | 2760（920 次读取，平均 3 项/次） |
+| `card.snapshot.dirty` / `.notDirty` | 1150 / 460 |
+| `BuildDesiredState` 总调用 | 1207（ApplyPass 57 + 卡片路径 1150） |
+| 原生分组同步：changed / unchanged | 0 / 285 |
+| 自定义分组同步：created / updated / unchanged | 0 / 0 / 114 |
+| `apply.incomplete` / 失败 | 0 / 0 |
+| `exceptions.unknown` | 0 |
+| `winrt.class_abi` | 0（本配置路径无 ABI 类名读取） |
+
+稳态可见时 UI 线程忙碌比例：`tick.total` 850.58ms / 60s ≈ 1.42% 单核（4Hz，每次平均 3.7ms，P99 4.52ms，最大 4.95ms）。
+
+#### 首次打开 3s（reset 后打开，统计窗口约 4.8s）
+
+| 路径 | 次数 | avg (µs) | P95 | P99 | max | total (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| `tick.total` | 18 | 2920.22 | 4315 | 4315 | 4315 | 52.56 |
+| `ui.send` | 18 | 3197.89 | 4679 | 4679 | 4679 | 57.56 |
+| `visual.total` | 14 | 3366.57 | 3722 | 3722 | 3722 | 47.13 |
+| `updateCard` | 98 | 235.58 | 324 | 438 | 438 | 23.09 |
+| `updateCard.tree` | 98 | 166.95 | 211 | 316 | 316 | 16.36 |
+| `card.snapshot` | 98 | 35.04 | 66 | 87 | 87 | 3.43 |
+| `desired.card` | 70 | 39.10 | 53 | 76 | 76 | 2.74 |
+| `card.sync` | 70 | 22.84 | 35 | 42 | 42 | 1.60 |
+| `apply.total` | 5 | 361.00 | 421 | 421 | 421 | 1.80 |
+
+- 首次打开窗口内 `card.changed=0`、`card.itemsWrite=0`、`group.set=0`；说明卡片同步已在 attach/worker 初始化阶段完成，打开动作本身只是增加可见态 VisualPass 频率。
+- 日志时间戳：宿主 attach → `[life] running` ≈ 266ms；attach → 首批 `[card] sync` ≈ 297ms（Windows 11 26300 实测一次）。
+
+#### 用户移动应用（1 次移动 + 5s 观察，窗口 7.0s）
+
+| 路径 / 指标 | 数值 |
+|---|---:|
+| 移动次数（`[cfg] AddApp` 日志） | 1（WorkBuddy AI：`custom:...ai` → `cat:0`） |
+| `apply.total`（最大/移动轮） | 511µs（8 次平均 413.6µs） |
+| `apply.syncNative` / `apply.syncCustom`（移动轮） | 90µs / 55µs |
+| `group.set` 次数 / 写入操作数 / 总条目 | 2 / 2 / 28 |
+| `native.changed` / `custom.updated` | 1 / 1 |
+| `card.changed` / `card.topChanged` / `card.itemsWrite` | 1 / 1 / 1 次，1953µs |
+| `updateCard` 最大（含写卡片） | 2226µs |
+| `card.sync` 最大 | 2035µs |
+| 其余 134 次脏卡同步 | 无变化（`card.unchanged=134`） |
+| 无变化同步 | `desired.card` 135 次（4.82ms 合计，avg 35.7µs） |
+| `visual.total` | 27 次 avg 3267.9µs，max 5137µs |
+| `hook.displayName.calls` / extra | 5 次 / avg 2.4µs |
+
+#### 隐藏态 15s（菜单关闭后）
+
+| 路径 | 次数 | avg (µs) | P95 | max | total (ms) |
+|---|---:|---:|---:|---:|---:|
+| `tick.total` | 60 | 853.02 | 3358 | 7999 | 51.18 |
+| `visual.total` | 8 | 4254.75 | 7437 | 7437 | 34.04 |
+| `updateCard` | 56 | 315.66 | 529 | 2896 | 17.68 |
+| `updateCard.tree` | 56 | 160.52 | 200 | 368 | 8.99 |
+| `apply.total` | 15 | 362.07 | 453 | 453 | 5.43 |
+| `card.snapshot` | 56 | 37.55 | 80 | 90 | 2.10 |
+| `desired.card` | 40 | 39.40 | 60 | 76 | 1.58 |
+| `card.sync` | 40 | 90.72 | 39 | 2610 | 3.63 |
+
+- 隐藏态每次 tick 平均 0.85ms；`VisualPass` 降频到约每 2s 一次（15s 内 8 次）。
+- 本次隐藏窗口内宿主重建触发了 2 次卡片修正（`card.changed=2`、`card.stackChanged=2`、`card.topChanged=1`、`card.itemsWrite=1` 1.688ms、`card.stackWrite` 1.06ms），证明兜底刷新在菜单关闭后仍能修复宿主重建，且无异常/失败。
+
+#### 启动后隐藏态 15s（首次打开前）
+
+| 路径 | 次数 | avg (µs) | P95 | max | total (ms) |
+|---|---:|---:|---:|---:|---:|
+| `tick.total` | 61 | 814.46 | 3750 | 9638 | 49.68 |
+| `visual.total` | 8 | 3914.25 | 8969 | 8969 | 31.31 |
+| `updateCard` | 56 | 245.50 | 414 | 564 | 13.75 |
+| `updateCard.tree` | 56 | 174.21 | 311 | 383 | 9.76 |
+| `apply.total` | 15 | 378.93 | 497 | 497 | 5.68 |
+| `card.snapshot` | 56 | 36.98 | 83 | 118 | 2.07 |
+| `desired.card` | 40 | 41.85 | 63 | 101 | 1.67 |
+| `card.sync` | 40 | 22.15 | 44 | 54 | 0.89 |
+
+### 1.4 资源基线
+
+| 时点 | Private Bytes | Working Set | Handles | Threads | GDI | USER |
+|---|---:|---:|---:|---:|---:|---:|
+| 启动后隐藏（首次打开前，15s） | 88.0 MB | 117.9 MB | 1198 | 88 | 1 | 50 |
+| 首次打开 3s | 88.3 MB | 118.7 MB | 1228 | 89 | 1 | 57 |
+| 可见稳态 60s（未右键菜单） | 86.7 MB | 117.6 MB | 988 | 28 | 1 | 29 |
+| 用户移动后（右键菜单+子菜单已使用） | 95.2 MB | 129.8 MB | 1034 | 24 | 44 | 31 |
+| 关闭菜单隐藏 15s（同上之后） | 95.0 MB | 129.5 MB | 1031 | 23 | 44 | 31 |
+
+说明：
+
+- 进程为 StartMenuExperienceHost；数值为宿主 + 注入 DLL 的进程整体值，线程数在 23~111 间波动（系统线程池/宿主自身，见第三节需长时观察）。
+- 使用一次右键菜单+子菜单后 GDI 对象由 1 变为 44，并在菜单关闭后保持 44；Private/Working Set 增加约 7~8MB，菜单关闭后未立即回落。该现象需要长时间浸泡判断是宿主自身有界缓存还是泄漏，阶段 5.0 不据此直接判定为泄漏。
+- `cache.stack = 4`、`cache.image = 0`、`appVms.size = 50`、`registry.present = 50`、`groups.custom = 2`、`dirty.keys = 5` 在稳态窗口保持恒定。
+- `runtime.worker = 1`、`runtime.hookActive = 0`（采样时无在途 hook 回调）、`runtime.state = 2 (Running)`。
+- 全部场景 `exceptions.unknown = 0`、`apply.incomplete = 0`、`card.fail.* = 0`、`stack rewrite failed` 日志为 0。
+
+### 1.5 模块性能热点表（按实测收益排序）
+
+| 优先级 | 热点 | 证据（可见稳态 60s） | 是否可优化 | 备注 |
+|---|---|---|---|---|
+| P1 | `UpdateCard` 标签/徽标视觉树扫描 `updateCard.tree` | 275.93ms/min，占 `updateCard` 390.36ms 的 70.7%、`visual.total` 786.28ms 的 35.1%；79,120 节点/min，49.1 节点/卡 | 是 | 每 250ms 对全部 7 张卡片重复深度扫描；无变化时仍扫描 |
+| P2 | VisualPass 全视觉树遍历（含 `ClassOfObj`） | `visual.total` 786.28ms/min；遍历 82,570 节点/min；`winrt.class_obj` 97,716 次/min、55.87ms/min | 有风险 | 359 节点/次 × 4Hz；用于发现 CategoryControl 与宿主重建，不能简单跳过 |
+| P3 | 脏卡重复同步 + 每卡重复 `BuildDesiredState` | 1150 次卡片同步/min 全部无写入；`desired.card` 47.20ms/min（1150 次），是 `desired.apply` 3.18ms 的 15 倍；`card.snapshot` 59.92ms/min、`card.sync` 25.36ms/min；920 次 stackRead/stackWrite 检查、0 次写入 | 是（可缓存同轮期望状态） | 未变化的 ItemsSource 没有实际写入（已正确跳过写），但重复做快照/分类/布局/比较 |
+| P4 | ApplyPass 周期扫描 | 57 次/min，348.28µs/次，19.85ms/min；枚举 50 应用/5 原生分类/2 自定义分组；`BuildDesiredState` 3.18ms/min | 低收益 | 无脏标记时约 1s 一次兜底；同时是宿主重建后恢复的基础 |
+| P5 | `ClassOfObj` 高频调用 | 97,716 次/min，0.57µs/次，55.87ms/min | 局部 | 大部分来自 VisualPass 遍历与卡片树扫描；单次成本低，但调用量高 |
+| P6 | 原生/自定义分组同步 | 稳态 0 次 `SetGroupApps`；移动场景 2 次共 100µs、写入 2 次 | 否（已增量） | 未变化不写；符合阶段 4 约束 |
+| P7 | Hook 额外工作 | `hook.displayName.extra` 2.4µs/次（7s 窗口 5 次）；`hook.catGroups` 额外为 ApplyPass 成本 | 否（低） | 上下文/菜单 Hook 仅用户操作触发，未在隔离窗口捕获；无高频证据 |
+| P8 | 日志/字符串/分配 | 稳态 `Log` 不产生逐条日志（`Log` 只在变化时输出）；`std::wstring`/`ClassOfObj` 分配包含在 P2/P5 | 观察 | 未发现独立热点；不做无数据支持的全局缓存 |
+
+结论：已确认“存在可避免的重复工作”（P1/P3），但**不存在无意义的写操作**：稳态 60s `card.changed=0`、`card.topChanged=0`、`card.stackChanged=0`、`card.itemsWrite=0`、`group.set=0`。UI 线程平均每次 tick 3.7ms、P99 4.52ms、最大 4.95ms，当前无响应退化证据；优化目标以降低重复扫描/重复计算为主，不改变调度语义。
+
+### 1.6 生命周期与稳定性风险清单（代码审查 + 基线证据）
+
+| 编号 | 风险 / 发现 | 位置 | 级别 | 证据与处理计划 |
+|---|---|---|---|---|
+| R1 | **堆叠内部项读取失败后继续使用部分序列**：`card.stackRead` 异常仅记日志，继续按不完整 `curSeq` 计算布局并可能重写堆叠内容 | `ui/category_card_sync.cpp` | 高（稳定性） | 代码审查确认；违反“失败时不使用部分结果覆盖有效状态”。计划在 5.2 改为读取失败即放弃本次卡片更新并保留原 ItemsSource/堆叠内容 |
+| R2 | **顶层 ItemsSource `ClearObservableVector` + `Append` 非事务**：写入中途异常会留下空/部分 ItemsSource；且会瞬时清空集合 | `ui/category_card_sync.cpp` | 高（稳定性/功能） | 代码审查确认；计划在 5.2 改为增量 diff 写入（不整体清空），异常时保留尽可能多的旧项 |
+| R3 | **堆叠对象 `try_as<IVector>` 失败被当作“无可用堆叠”**：可能把 >4 项卡片降级为前 4 项并丢弃隐藏项 | `ui/category_card_sync.cpp` | 高（功能/异常恢复） | 代码审查确认；计划在 5.2 视为读取失败并保留原状态 |
+| R4 | **`g_stackCache` 生命周期**：按卡片 key 持有强引用；缓存于 `ResetRuntimeStateForInit` 清空；删除自定义分类/宿主重建后旧 key 的堆叠对象保留到下次同 key 覆盖或重置；N≤4 时缓存旧堆叠对象以便再次增长复用，宿主重建后存在复用旧对象的可能 | `ui/category_card_sync.cpp` | 中 | 代码审查；5.3 通过宿主重启/分类删除压力验证是否出现旧对象或增长；必要时在 5.2 增加按删除分类清理与重建校验 |
+| R5 | **重复初始化可能重复注册窗口事件**：`InstallWindowEventsOnce` 未保存 event_token/revoker，`ResetRuntimeStateForInit` 仅把 `g_windowEventsInstalled=false`；同一进程内 uninstall→initialize 时旧 Window/CoreWindow 处理器仍挂在原对象上 | `w11cat.cpp` | 中 | 代码审查确认（生命周期测试走独立进程，不覆盖同进程重注册）；5.2 评估改为保存 token 并在停止/重置时 revoke |
+| R6 | **Reset 在 worker 线程清空 XAML/WinRT 对象**：`ResetRuntimeStateForInit` 在 worker 持有 `g_cfgMu` 时释放 `g_customGroups`、对话框、菜单、timer 等 UI 对象；同一宿主内重初始化时可能与 UI 线程亲和性冲突 | `w11cat.cpp` | 中 | 代码审查；正常宿主重启为进程级，5.3 宿主重启验证；若同进程重初始化场景需要保证 UI 线程清理 |
+| R7 | **锁顺序**：已核对 `g_uiSeq → g_taskMu`（不持有等待 UI）；`g_cfgMu → g_stackMu`（仅 ResetCardSyncState）；`g_lifeMu` 包裹 `StopUiResources`（15s 等 worker）但不与 UI 侧反向获取；`g_stackMu` 内不取 `g_cfgMu`；未发现反转环。`Log` 的 SRWLOCK 在 `g_cfgMu` 内可能产生文件 I/O 阻塞但无跨锁环 | 多文件 | 低 | 保持现状；优化不扩大持锁范围，不把未完成快照暴露到锁外 |
+| R8 | **`g_menuVisible`/UI 状态非原子跨线程读写**：大部分 UI 线程访问，但 `StopUiResourcesOnThread` 等经 `RunOnUiThread` 执行；`g_menuVisible` 由窗口事件和 Tick（UI 线程）访问，Worker 不直接写；`g_activeMenu` 等仅 UI 线程+Reset（见 R6） | `w11cat.cpp` | 低 | 记录；不引入新的跨线程 UI 访问 |
+| R9 | **`g_imgCache` 无 LRU**：达到上限整体清空（有界上限，当前无自定义图标 `cache.image=0`） | `ui/image_loader.cpp` | 低 | 有界，暂不修改 |
+| R10 | **O(n²) 查找**：`FindAppIdByVmAbiLocked`、`PreserveNativeCatLocked` 在全应用表线性扫描；50 应用规模下 `ApplyPass` 总耗时 0.35ms/次 | `w11cat.cpp` | 低 | 未进入优化优先级；仅在后续规模增长时评估 |
+| R11 | **后台 GDI/USER/内存未回落**：一次右键菜单后 GDI 1→44，Private +~7MB，关闭菜单 15s 后仍为 44/95MB | 宿主资源 | 待验证 | 不能仅凭 15s 判定泄漏；5.3 30 分钟浸泡记录趋势并判断有界缓存/系统行为/真泄漏 |
+| R12 | **`DllMain` 创建/启动 worker**：既有设计（loader lock 下创建事件/线程） | `w11cat.cpp` | 低（既有） | 本阶段不改 DLL 加载/注入体系 |
+
+### 1.7 优化优先级与 5.1 选择
+
+1. **5.1 首选：P1 `UpdateCard` 视觉树扫描优化**（275.93ms/min，占可视刷新 35%；每卡约 49 节点、无变化仍全量扫描）。目标：在保持“宿主重建后仍能纠正标签/徽标、无变化不写 UI”的前提下减少重复遍历节点/时间，优化前后用同一场景对比 `updateCard.tree`、`updateCard`、`visual.total` 与节点访问数。
+2. 后续候选（按 5.1 后数据决定是否进入）：P3 同轮期望状态快照/查询（消除 1150 次/min 重复 `BuildDesiredState`，47.2ms/min）；P2 VisualPass 遍历缓存需先证明不增加强引用与漏刷新风险。
+3. 5.2 优先处理 R1/R2/R3 异常恢复；R4/R5/R6 在 5.2/5.3 按可验证性处理，不把未经证实的问题打包进性能提交。
+4. 5.3 完成重复开关 100 次、分类变更压力、宿主/Explorer 重启、30 分钟浸泡与可用 DPI/显示环境验证；当前环境仅 100% DPI 单活动显示，125%/150%、多显示器、其他 Windows build 如无法实测将标记为未验证。
+
+### 1.8 阶段 5.0 改动文件与测试
+
+- 新增：`src/w11cat/core/perf_stats.h`、`src/w11cat/core/perf.h`、`src/w11cat/core/perf.cpp`；
+- 修改：`src/w11cat/w11cat.cpp`（仅诊断打点/控制/资源统计，不改变生产调度）、`src/w11cat/ui/category_card_sync.cpp`（诊断打点与计数，不改变同步逻辑）、`src/w11cat/platform/winrt_class.cpp`（计时）、`src/w11cat/ui/image_loader.cpp`（缓存 gauge）、`tools/build_zig.ps1`（加入 perf.cpp）、`tests/unit_tests.cpp`（新增 `TestPerfStats` 13 项）、`src/w11cat/watch/expected_dll_hash.h`（构建自动更新，watcher 重建）；
+- 测试：`UNIT_TESTS pass=378 fail=0`（阶段 4 基线 365，+13）、`SECURITY_TESTS 43`、`WATCHER_TESTS 4`、`BOOTSTRAP_TESTS 6`、`INSTALL_TESTS 407`、`LIFECYCLE_TEST PASS`、`ALL_TESTS_PASSED`；
+- 构建（诊断基线）：DLL 955392 字节，SHA-256 `26fe1a56d0dc0595d5bcf67deb3537a279760f559ad6e643af5e557c4f31bf24`；watcher 439808 字节（随内嵌哈希重建）；
+- `verify_release.ps1` 仍按阶段边界不更新 `dist/`，保留 1 项预期失败（不伪造）。
+- 本子阶段提交：`（阶段 5 最终提交清单统一填写实际 SHA）`。

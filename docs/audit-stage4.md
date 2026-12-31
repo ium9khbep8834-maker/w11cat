@@ -183,3 +183,54 @@
 
 - P0：`732b0a73b5545b480c2e4ffd1d8cd47358a5661e`
 - 本子阶段（分层 1）提交见下方 Git 记录（独立 commit，仅本模块拆分与测试/文档）。
+
+## 三、核心 DLL 分层（子阶段 2）：卡片同步 UI/Integration 模块抽取
+
+### 3.1 拆分前调用链
+
+`w11cat.cpp` 在配置读写的同一临界区内定义 `ClearVector`、`RewriteVectorItems`、`SyncCardItems` 及全局 `g_cardStackCache`：
+`UpdateCard(ui 线程) → SyncCardItems（锁内取 dirtyKeys/desired/VM 映射 → WinRT 读写 ItemsSource/堆叠）`。
+卡片同步是 UI/Integration 层职责（操作 WinRT ItemsSource、原生堆叠对象），与主文件中的 Hook/菜单/数据引擎混在一起，无法独立审查，也没有清晰的数据快照边界。
+
+### 3.2 模块边界与接口
+
+新增 `src/w11cat/ui/category_card_sync.h/.cpp`：
+
+- `w11ui::CardSyncSnapshot { dirty, desiredIds, desiredVms, abiToId }`：调用方在自身锁内采集的数据快照；
+- `w11ui::CardSnapshotProvider = std::function<CardSyncSnapshot(std::wstring const& key)>`：由 `w11cat.cpp` 提供；
+- `w11ui::SyncCardItems(ItemsControl, key, provider)`：展开当前卡片预览（含原生堆叠内部项）→ `w11card::PlanCardLayout` → 复用并重写原生堆叠内容 → diff 更新顶层 ItemsSource；必须在 UI 线程调用；
+- `w11ui::ResetCardSyncState()`：清理模块内部缓存的原生堆叠对象；
+- 模块内部拥有 `g_stackCache`（`std::mutex` 保护），不再由 `w11cat.cpp` 持有该缓存。
+
+`w11cat.cpp` 保留：
+- `CollectCardSyncSnapshot(key)`：在 `g_cfgMu` 内读取 `g_dirtyKeys`、`DesiredAppIdsFor`、`g_appVms` 并填充快照；
+- `UpdateCard` 调用 `w11ui::SyncCardItems`；`ResetRuntimeStateForInit` 调用 `w11ui::ResetCardSyncState()`；
+- 数据所有权仍为：`g_cfg`/`g_appRegistry`/`g_appVms`/`g_dirtyKeys` 在 `w11cat.cpp` 并由 `g_cfgMu` 保护；卡片同步模块不缓存应用/分类状态，只缓存原生堆叠对象。
+
+### 3.3 依赖方向与线程安全
+
+- 依赖：`w11cat.cpp` → `ui/category_card_sync` → `model/card_layout`、`model/startmenu_classes`、`platform/winrt_class`、`core/log`、`model/app_registry`；无反向依赖、无环，纯模型仍不依赖 WinRT。
+- 线程：快照采集在 UI 线程调用并获取 `g_cfgMu`，释放锁后进行 WinRT ItemsSource 操作（与拆分前相同）；堆叠缓存仅模块内 `std::mutex` 保护；`ResetCardSyncState` 可在重置时安全清空。未改变 Lock 顺序（未在持 `g_cfgMu` 时获取模块锁，模块也不回调 `g_cfgMu`）。
+
+### 3.4 改动文件、测试与构建
+
+- 新增 `src/w11cat/ui/category_card_sync.h/.cpp`；
+- `src/w11cat/w11cat.cpp` 移除 `ClearVector`/`RewriteVectorItems`/`SyncCardItems` 与 `g_cardStackCache`，新增 `CollectCardSyncSnapshot` 并接入新模块；
+- `tools/build_zig.ps1` DLL 源加入 `ui/category_card_sync.cpp`；
+- `src/w11cat/watch/expected_dll_hash.h` 随新 DLL 自动更新（watcher 仅内嵌哈希重建，注入/ABI 未改）。
+- 完整测试：`UNIT_TESTS pass=365 fail=0`、`SECURITY_TESTS pass=43`、`WATCHER_TESTS pass=4`、`BOOTSTRAP_TESTS pass=6`、`INSTALL_TESTS pass=407`、`LIFECYCLE_TEST PASS`、`ALL_TESTS_PASSED`（本阶段无新增单测；纯槽位/规则测试沿用 P0 的 24 项与分层 1 的 8 项）；`verify_release.ps1` 仍 1 项阶段边界预期失败（dist 未更新）。
+- 最终构建：DLL `846336` 字节，SHA-256 `05a593acc524fd6f955612af1ad808e2b523625d9df6f793593edc3faa7c8022`；watcher `439808` 字节，SHA-256 `2b77cce2b99c0dd8cd95edc37c1eeaf02e0e885dc910fd46334466d4ae3c9883`；`expected_dll_hash.h` 与 DLL 一致。
+- 实机冒烟（Win11 26300，临时包，原始配置）：新 DLL 注入、开始菜单打开、原生卡片同步日志 `[card] sync key=cat:15/0/16 ...` 与 P0 一致，布局紧凑；自定义 ai 卡片堆叠板由原生异步渲染，重新打开开始菜单后完整显示（`build/cmp_reopen_ai.png` 证据），无 `stack rewrite failed`/崩溃/异常；未改动分类未触碰。分层 1 冒烟截图 `build/s4_split1_smoke.png`、最终构建截图 `build/s4_evidence_final2.png`、P0 前后/展开/Steam 证据均在本地 `build/s4-evidence/`（未提交）。
+- 未覆盖：本拆分仅搬迁 UI 同步代码与缓存所有权，无行为变更；实机未做长时间浸泡/多显示器；右键菜单、管理员运行项、应用自带选项在 P0 实机中已验证菜单显示正常且未改实现（分层未触碰这些路径）。
+
+### 3.5 提交记录
+
+- P0 卡片槽位修复：`732b0a73b5545b480c2e4ffd1d8cd47358a5661e`
+- 核心 DLL 分层 1（platform/winrt_class + model/startmenu_classes）：`7e83e675756212caa0b2555043e54491aed36660`
+- 核心 DLL 分层 2（ui/category_card_sync）：本轮独立 commit（HEAD），基线 `7e83e675756212caa0b2555043e54491aed36660`。
+
+## 四、阶段 4 验收核对
+
+- P0：真实根因确认（Suite 嵌套项被 `IsTileClass` 排除、卡片重建丢弃 SuiteTile、堆叠内容陈旧、槽位按普通应用数计算）；纯模块 `card_layout` + 24 项单测；实机同类分类修复前后对比与嵌套交互验证通过。
+- 分层：模块职责（Core/Model/Platform/Storage/UI-Integration）明确；新增 platform `winrt_class`、model `startmenu_classes`/`card_layout`、ui `category_card_sync`；依赖单向无环；无重复状态所有权；未整体重写 `w11cat.cpp`（仍保留 Hook/菜单/对话框/数据引擎协调入口）。
+- 工程：完整测试通过（unit 365 + security 43 + watcher 4 + bootstrap 6 + install 407 + lifecycle）；正式 DLL 构建通过；watcher 内嵌哈希同步；实机冒烟通过；`dist/`/`release/`/README 未改，`verify_release.ps1` 1 项预期失败未伪造；未宣称 CI 通过。

@@ -85,6 +85,7 @@ namespace wst = winrt::Windows::Storage;
 #include "model/startmenu_classes.h"
 #include "storage/config_store.h"
 #include "ui/image_loader.h"
+#include "ui/category_card_sync.h"
 #include "runtime/lifecycle_core.h"
 
 // Rate-limited log for recoverable unknown exceptions (never fail silently,
@@ -245,8 +246,6 @@ static std::map<int, std::wstring> g_nativeNames;          // catId -> native di
 // g_appVms 仅保存当前快照中 AppId -> WinRT VM 强引用，两者都由 g_cfgMu 保护。
 static AppRegistry g_appRegistry;
 static std::map<AppId, wf::IInspectable> g_appVms;
-// Native overflow stack object per card key (reused across syncs; cleared on reset).
-static std::map<std::wstring, wf::IInspectable> g_cardStackCache;
 static wuxc::MenuFlyout g_activeMenu{nullptr};
 static wf::IAsyncOperation<wuxc::ContentDialogResult> g_pendingDialogOp{nullptr};
 static wuxc::ContentDialog g_currentDialog{nullptr};
@@ -1060,182 +1059,25 @@ static std::vector<AppId> DesiredAppIdsFor(std::wstring const& key) {
     return DesiredAppIdsForLocked(key);
 }
 
-static void ClearVector(wfc::IObservableVector<wf::IInspectable> const& v) {
-    while (v.Size() > 0) v.RemoveAt(v.Size() - 1);
-}
-
-static bool RewriteVectorItems(wfc::IVector<wf::IInspectable> const& vec,
-                               std::vector<wf::IInspectable> const& items, bool& changed) {
-    changed = false;
-    uint32_t cur = vec.Size();
-    bool same = cur == (uint32_t)items.size();
-    if (same) {
-        for (uint32_t i = 0; i < cur; i++) {
-            auto e = vec.GetAt(i);
-            if (!e || winrt::get_abi(e) != winrt::get_abi(items[i])) { same = false; break; }
+// Collects the card-sync data snapshot under g_cfgMu; layout/WinRT work is done by
+// ui/category_card_sync.cpp.
+static w11ui::CardSyncSnapshot CollectCardSyncSnapshot(std::wstring const& key) {
+    w11ui::CardSyncSnapshot snap;
+    std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+    if (g_dirtyKeys.count(key) == 0) return snap;
+    snap.dirty = true;
+    std::vector<AppId> wantIds = DesiredAppIdsFor(key);
+    for (AppId id : wantIds) {
+        wf::IInspectable vm = VmForAppIdLocked(id);
+        if (vm) {
+            snap.desiredVms[id] = vm;
+            snap.desiredIds.push_back(id);
         }
     }
-    if (same) return true;
-    try {
-        while (vec.Size() > 0) vec.RemoveAt(vec.Size() - 1);
-        for (auto const& o : items) vec.Append(o);
-        changed = true;
-        return true;
-    } catch (hresult_error const& e) {
-        Log(L"[card] stack rewrite failed hresult 0x%08X", (unsigned)e.code().value);
-        return false;
-    } catch (...) {
-        Log(L"[card] stack rewrite failed (unknown exception)");
-        return false;
+    for (auto const& kv : g_appVms) {
+        if (kv.second) snap.abiToId[winrt::get_abi(kv.second)] = kv.first;
     }
-}
-
-static void SyncCardItems(wuxc::ItemsControl ic, void* groupAbi, std::wstring const& key) {
-    (void)groupAbi;
-    // Snapshot desired AppIds/VM references and current VM->AppId map under g_cfgMu,
-    // then do pure layout computation and WinRT sync outside the lock.
-    std::vector<AppId> wantIds;
-    std::vector<AppId> desiredIds;
-    std::map<AppId, wf::IInspectable> desiredVms;
-    std::map<void*, AppId> abiToId;
-    wf::IInspectable cachedStack{nullptr};
-    {
-        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
-        if (g_dirtyKeys.count(key) == 0) return;
-        wantIds = DesiredAppIdsFor(key);
-        for (AppId id : wantIds) {
-            wf::IInspectable vm = VmForAppIdLocked(id);
-            if (vm) {
-                desiredVms[id] = vm;
-                desiredIds.push_back(id);
-            }
-        }
-        for (auto const& kv : g_appVms) {
-            if (kv.second) abiToId[winrt::get_abi(kv.second)] = kv.first;
-        }
-        auto itCache = g_cardStackCache.find(key);
-        if (itCache != g_cardStackCache.end()) cachedStack = itCache->second;
-    }
-    auto src = ic.ItemsSource();
-    auto ov = src.try_as<wfc::IObservableVector<wf::IInspectable>>();
-    if (!ov) return;
-
-    std::vector<w11card::SeqItem> curSeq;
-    std::vector<wf::IInspectable> opaqueObjs;
-    uint32_t unknownTiles = 0;
-    auto addPreviewItem = [&](wf::IInspectable const& el) {
-        if (!el) return;
-        std::wstring cls = ClassOfObj(el);
-        if (IsTileClass(cls)) {
-            auto it = abiToId.find(winrt::get_abi(el));
-            if (it != abiToId.end()) {
-                w11card::SeqItem s;
-                s.kind = w11card::SeqItem::Kind::Tile;
-                s.appId = it->second;
-                curSeq.push_back(s);
-                return;
-            }
-            if (cls == L"StartMenu.AllAppsTileViewModel") {
-                // Unmappable regular tile: never leave it as a blank slot.
-                unknownTiles++;
-                return;
-            }
-            // SuiteTile / preview wrapper: preserve as opaque nested item.
-        }
-        w11card::SeqItem s;
-        s.kind = w11card::SeqItem::Kind::Nested;
-        s.opaqueId = (uint32_t)opaqueObjs.size();
-        opaqueObjs.push_back(el);
-        curSeq.push_back(s);
-    };
-
-    wf::IInspectable stackObj{nullptr};
-    bool stackFound = false;
-    uint32_t cur = ov.Size();
-    for (uint32_t i = 0; i < cur; i++) {
-        auto el = ov.GetAt(i);
-        std::wstring cls = ClassOfObj(el);
-        if (w11sm::IsOverflowStackClass(cls)) {
-            if (!stackFound) {
-                stackFound = true;
-                stackObj = el;
-                // Flatten the native overflow stack items into the effective preview order.
-                try {
-                    auto iv = el.try_as<wfc::IVector<wf::IInspectable>>();
-                    if (iv) {
-                        uint32_t inner = iv.Size();
-                        for (uint32_t k = 0; k < inner; k++) addPreviewItem(iv.GetAt(k));
-                    }
-                } catch (hresult_error const& e) {
-                    Log(L"[card] stack read failed key=%ls hresult 0x%08X", key.c_str(), (unsigned)e.code().value);
-                } catch (...) { LogUnknownException(__LINE__); }
-                continue;
-            }
-            // Any additional nested vector is treated as an opaque nested item.
-        }
-        addPreviewItem(el);
-    }
-    if (!stackObj) stackObj = cachedStack;
-    if (stackFound && stackObj) {
-        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
-        g_cardStackCache[key] = stackObj;
-    }
-    wfc::IVector<wf::IInspectable> stackVec{nullptr};
-    if (stackObj) stackVec = stackObj.try_as<wfc::IVector<wf::IInspectable>>();
-    bool hasUsableStack = stackVec != nullptr;
-
-    w11card::CardLayout plan = w11card::PlanCardLayout(curSeq, desiredIds, hasUsableStack);
-    auto resolveItems = [&](std::vector<w11card::SeqItem> const& seq) {
-        std::vector<wf::IInspectable> out;
-        for (auto const& it : seq) {
-            if (it.kind == w11card::SeqItem::Kind::Tile) {
-                auto f = desiredVms.find(it.appId);
-                if (f != desiredVms.end() && f->second) out.push_back(f->second);
-            } else if (it.opaqueId < opaqueObjs.size() && opaqueObjs[it.opaqueId]) {
-                out.push_back(opaqueObjs[it.opaqueId]);
-            }
-        }
-        return out;
-    };
-    std::vector<wf::IInspectable> topObjs = resolveItems(plan.topSlots);
-    std::vector<wf::IInspectable> overflowObjs = resolveItems(plan.overflowItems);
-
-    bool changed = false;
-    if (plan.overflow && stackVec) {
-        bool stackChanged = false;
-        if (!RewriteVectorItems(stackVec, overflowObjs, stackChanged)) {
-            // Fallback: keep the native stack object but leave its previous content.
-        }
-        if (stackChanged) changed = true;
-    }
-    std::vector<wf::IInspectable> target = topObjs;
-    if (plan.overflow && stackObj) target.push_back(stackObj);
-
-    bool sameTop = ov.Size() == (uint32_t)target.size();
-    if (sameTop) {
-        for (uint32_t i = 0; i < ov.Size(); i++) {
-            auto e = ov.GetAt(i);
-            if (!e || winrt::get_abi(e) != winrt::get_abi(target[i])) { sameTop = false; break; }
-        }
-    }
-    if (!sameTop) {
-        try {
-            ClearVector(ov);
-            for (auto const& o : target) ov.Append(o);
-            changed = true;
-        } catch (hresult_error const& e) {
-            Log(L"[card] sync failed key=%ls hresult 0x%08X", key.c_str(), (unsigned)e.code().value);
-            return;
-        }
-    }
-    if (changed) {
-        uint32_t nestedInTop = 0;
-        for (auto const& it : plan.topSlots) if (it.kind == w11card::SeqItem::Kind::Nested) nestedInTop++;
-        std::wstring suffix = unknownTiles ? (L", droppedUnknown=" + std::to_wstring(unknownTiles)) : L"";
-        Log(L"[card] sync key=%ls top=%u nested=%u overflow=%d overflowItems=%u (desired=%u%ls)",
-            key.c_str(), (unsigned)topObjs.size(), nestedInTop, plan.overflow ? 1 : 0,
-            (unsigned)overflowObjs.size(), (unsigned)desiredIds.size(), suffix.c_str());
-    }
+    return snap;
 }
 
 static void UpdateCard(wux::DependencyObject cardDo) {
@@ -1274,7 +1116,7 @@ static void UpdateCard(wux::DependencyObject cardDo) {
         if (iti != g_cfg.icons.end()) { iconPath = iti->second.first; iconGlyph = iti->second.second; }
     }
     if (auto ic = cardDo.try_as<wuxc::ItemsControl>()) {
-        try { SyncCardItems(ic, abi, key); } catch (hresult_error const& e) { Log(L"[card] sync tiles failed 0x%08X", (unsigned)e.code().value); } catch (...) { LogUnknownException(__LINE__); }
+        try { w11ui::SyncCardItems(ic, key, CollectCardSyncSnapshot); } catch (hresult_error const& e) { Log(L"[card] sync tiles failed 0x%08X", (unsigned)e.code().value); } catch (...) { LogUnknownException(__LINE__); }
     }
     // 直接子节点 RootGrid
     wuxc::Grid rootGrid{nullptr};
@@ -2920,7 +2762,7 @@ static void ResetRuntimeStateForInit() {
     g_nativeNames.clear();
     g_appRegistry.Clear();
     g_appVms.clear();
-    g_cardStackCache.clear();
+    w11ui::ResetCardSyncState();
     g_activeMenu = nullptr;
     g_pendingDialogOp = nullptr;
     g_currentDialog = nullptr;

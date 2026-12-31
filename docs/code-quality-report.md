@@ -234,3 +234,11 @@ watcher（`w11cat-watch.exe`）：`watch/w11cat_watch.cpp` + `sha256.h`、`injec
 - 新增 `platform/winrt_class.{h,cpp}`（`ClassOfAbi`/`ClassOfObj`，仅依赖 WinRT Foundation，无状态）与 `model/startmenu_classes.h`（`IsTileClass`/`IsOverflowStackClass` 纯内联规则，离线可测）。
 - `w11cat.cpp` 移除内联重复定义并以 using/命名空间调用；`SyncCardItems` 堆叠判断改用 `w11sm::IsOverflowStackClass`；依赖方向 `w11cat.cpp → platform/model`，无反向依赖/环。
 - 构建源加入 `platform/winrt_class.cpp`；单测新增 `TestStartMenuClasses` 8 项 → `UNIT_TESTS pass=365 fail=0`，其余 security 43 / watcher 4 / bootstrap 6 / install 407 / lifecycle PASS；DLL `844288` 字节 `b38b58e656d1e0be805d69b9f5494812649bbb4913cd1344f7cf188ebcb930f0`；实机冒烟通过，无回归。
+
+### 5.3 核心 DLL 分层子阶段 2：卡片同步模块（ui/category_card_sync）
+
+- 新增 `ui/category_card_sync.{h,cpp}`：`CardSyncSnapshot`/`CardSnapshotProvider`/`SyncCardItems`/`ResetCardSyncState`；内部拥有原生堆叠对象缓存（`std::mutex` 保护）。
+- `w11cat.cpp` 移除 `ClearVector`/`RewriteVectorItems`/`SyncCardItems` 与 `g_cardStackCache`，改为 `CollectCardSyncSnapshot`（`g_cfgMu` 内采集快照）+ `w11ui::SyncCardItems` 调用；`ResetRuntimeStateForInit` 调用 `w11ui::ResetCardSyncState()`。
+- 依赖：`w11cat → ui/category_card_sync → model/card_layout + model/startmenu_classes + platform/winrt_class + core/log + model/app_registry`，无反向依赖/环；数据所有权仍在 `w11cat.cpp` 的 `g_cfg`/`g_appRegistry`/`g_appVms`/`g_dirtyKeys`（`g_cfgMu`），UI 模块仅操作 WinRT ItemsSource。
+- 测试：`UNIT_TESTS pass=365`、security 43、watcher 4、bootstrap 6、install 407、lifecycle PASS、`ALL_TESTS_PASSED`；最终构建 DLL `846336` 字节 `05a593acc524fd6f955612af1ad808e2b523625d9df6f793593edc3faa7c8022`，watcher `439808` 字节 `2b77cce2b99c0dd8cd95edc37c1eeaf02e0e885dc910fd46334466d4ae3c9883`；实机冒烟通过（原生卡片同步日志一致、布局紧凑、自定义卡片堆叠板重新打开后完整显示、无失败日志）。`verify_release.ps1` 仍 1 项预期失败（dist 未更新，不伪造）。
+- 阶段 4 提交：P0 `732b0a7`；分层 1 `7e83e67`；分层 2 见 HEAD。

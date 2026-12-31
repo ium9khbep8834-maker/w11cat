@@ -213,3 +213,18 @@ watcher（`w11cat-watch.exe`）：`watch/w11cat_watch.cpp` + `sha256.h`、`injec
 ### 4.5 遗留边界
 
 - 同名真实应用样本未实机覆盖（模型测试与映射校验覆盖）；不完整快照除初始 AllApps 指针不可用外未做真实故障注入；未重复展开分类截图与文件夹槽位验证（逻辑未改）；管理员启动未实际执行；改名/剪枝配置迁移未接入；`dist/`/`release.json`/README/Release 未更新，等待后续发布阶段。
+
+## 5. 阶段 4：分类卡片槽位修复与核心 DLL 分层治理（进行中）
+
+### 5.1 P0：分类卡片空白槽位与嵌套项目排列修复
+
+- **根因**：原生 `group.Apps` 混有普通 `AllAppsTileViewModel` 与嵌套 `AllAppsSuiteViewModel`（套件/文件夹/组合项）；卡片预览中嵌套项表现为 `AllAppsSuiteTileViewModel`，>4 个有效项时第 4 槽是原生嵌套 `IObservableVector` 堆叠对象。旧 `IsTileClass` 不识别 `AllAppsSuiteViewModel`；`SetGroupApps(keepFolders)` 把嵌套项统一挪到最前；`SyncCardItems` 仅按普通 AppId 列表重建槽位，丢弃直接槽位中的 SuiteTile，且未更新原生堆叠内部项，导致含嵌套项的脏卡片少槽位/空白/堆叠内容陈旧。
+- **修复**：新增 WinRT-free 纯模块 `model/card_layout.{h,cpp}`：
+  - `MergeDesiredItems` 按期望 AppId 顺序合并普通磁贴，并将嵌套项按原间隔位置保留（不拆散、不扁平化、不丢失）；
+  - `PlanCardLayout` 以「普通磁贴 + 嵌套项」有效项数计算槽位：≤4 项直接占槽，>4 项时前 3 项 + 原生堆叠对象（内部最多 4 项），无可用堆叠时退化为前 4 项。
+  - `SetGroupApps` 改用合并规则并保持增量 diff；`SyncCardItems` 解析当前预览（展开堆叠内部项）→ 计划 → 复用并重写原生堆叠内容 → diff 更新顶层 ItemsSource；新增按卡片键的原生堆叠对象缓存并在 `ResetRuntimeStateForInit` 清空；未登记普通磁贴明确计数丢弃，不保留空槽。
+  - 诊断日志变化时才输出：`[apply] native cat=.. items=.. apps=.. nested=..`、`[apply] group ... synced -> N items (a apps, n nested)`、`[card] sync key=... top=.. nested=.. overflow=.. overflowItems=.. (desired=..)`。
+- **改动文件**：`src/w11cat/model/card_layout.h/.cpp`（新增）、`src/w11cat/w11cat.cpp`、`tools/build_zig.ps1`、`tests/run_tests.ps1`、`tests/unit_tests.cpp`（新增 `TestCardLayout` 24 项断言）、`src/w11cat/watch/expected_dll_hash.h`（构建自动更新）、`docs/audit-stage4.md`。
+- **测试**：`UNIT_TESTS pass=357 fail=0`（+24）、`SECURITY_TESTS pass=43`、`WATCHER_TESTS pass=4`、`BOOTSTRAP_TESTS pass=6`、`INSTALL_TESTS pass=407`、`LIFECYCLE_TEST PASS`、`ALL_TESTS_PASSED`。
+- **构建**：DLL `843264` 字节，SHA-256 `b0356e5ddc3282b8eda73e35c512b0b6a030bd53357a28e2a03227e44b9aafea`；watcher 随内嵌哈希重建（逻辑/ABI 未改）；`verify_release.ps1` 仍为阶段边界下 1 项预期失败（dist 未更新）。
+- **实机**：Win11 26300 / StartMenu.dll 2610.22004.400.0：修复前 `开发人员工具`/`其他`/`娱乐(原生)`/`ai` 缺失嵌套槽位或空白；修复后上述卡片 4 槽紧凑（开发人员工具=2 应用+套件磁贴+堆叠；其他=3+堆叠4；娱乐=Game Bar+Steam 文件夹板+UU远程+堆叠；ai=3+堆叠）；打开原生「娱乐」内部显示正常（Game Bar 带子标签、Steam 文件夹板），点击 Steam 可进入并显示 Steam / Steam Support Center；右键移动 DeepSeek 出 ai 后堆叠与分组同步更新无空白/重复；未改动的分类不触碰。细节与未覆盖项见 `docs/audit-stage4.md`。

@@ -11,6 +11,7 @@
 #include "model/json.h"
 #include "model/app_registry.h"
 #include "model/category_model.h"
+#include "model/card_layout.h"
 #include "platform/file_utils.h"
 #include "storage/config_store.h"
 #include "image_limits.h"
@@ -740,6 +741,87 @@ static void TestCategoryModelIntegration() {
     CHECK(mback.nativeGroups[0].appIds.size() == 1 && mback.nativeGroups[0].appIds[0] == mid, "cm: moved-back app returns to native plan");
 }
 
+static void TestCardLayout() {
+    using w11card::SeqItem;
+    auto T = [](AppId id) { SeqItem s; s.kind = SeqItem::Kind::Tile; s.appId = id; return s; };
+    auto N = [](uint32_t h) { SeqItem s; s.kind = SeqItem::Kind::Nested; s.opaqueId = h; return s; };
+    auto eq = [](std::vector<SeqItem> const& a, std::vector<SeqItem> const& b) { return a == b; };
+
+    // Only regular apps: desired order is used, compact slots.
+    {
+        auto eff = w11card::MergeDesiredItems({}, {1, 2, 3});
+        CHECK(eff.size() == 3 && eq(eff, {T(1), T(2), T(3)}), "card: only apps follow desired order");
+        auto plan = w11card::PlanCardLayout({}, {1, 2, 3}, true);
+        CHECK(!plan.overflow && eq(plan.topSlots, {T(1), T(2), T(3)}) && plan.overflowItems.empty(), "card: 3 apps fill 3 slots without overflow");
+        auto plan4 = w11card::PlanCardLayout({}, {1, 2, 3, 4}, true);
+        CHECK(!plan4.overflow && plan4.topSlots.size() == 4, "card: 4 apps fill 4 slots without overflow");
+    }
+    // Overflow stack on >4 effective items, capped at 4 stack items.
+    {
+        auto p5 = w11card::PlanCardLayout({}, {1, 2, 3, 4, 5}, true);
+        CHECK(p5.overflow && eq(p5.topSlots, {T(1), T(2), T(3)}) && eq(p5.overflowItems, {T(4), T(5)}), "card: 5 apps use 3 slots + stack(2)");
+        auto p9 = w11card::PlanCardLayout({}, {1, 2, 3, 4, 5, 6, 7, 8, 9}, true);
+        CHECK(p9.overflow && p9.topSlots.size() == 3 && p9.overflowItems.size() == 4 && eq(p9.overflowItems, {T(4), T(5), T(6), T(7)}), "card: overflow stack caps at 4 items");
+        auto p5n = w11card::PlanCardLayout({}, {1, 2, 3, 4, 5}, false);
+        CHECK(!p5n.overflow && p5n.topSlots.size() == 4 && p5n.overflowItems.empty(), "card: no native stack -> 4 tiles fallback");
+    }
+    // Nested item at first / middle / end positions.
+    {
+        auto f = w11card::MergeDesiredItems({N(9), T(1), T(2)}, {1, 2});
+        CHECK(eq(f, {N(9), T(1), T(2)}), "card: nested at first stays first");
+        auto m = w11card::MergeDesiredItems({T(1), N(9), T(2)}, {1, 2});
+        CHECK(eq(m, {T(1), N(9), T(2)}), "card: nested in middle keeps position");
+        auto l = w11card::MergeDesiredItems({T(1), T(2), N(9)}, {1, 2});
+        CHECK(eq(l, {T(1), T(2), N(9)}), "card: nested at end stays last");
+    }
+    // Multiple / mixed nested items preserve order and compact layout.
+    {
+        auto eff = w11card::MergeDesiredItems({N(1), T(1), N(2), T(2), N(3)}, {1, 2});
+        CHECK(eq(eff, {N(1), T(1), N(2), T(2), N(3)}), "card: multiple nested items keep gaps");
+        auto plan = w11card::PlanCardLayout({N(1), T(1), N(2), T(2), N(3)}, {1, 2}, true);
+        CHECK(plan.overflow && plan.topSlots.size() == 3 && eq(plan.topSlots, {N(1), T(1), N(2)}) && eq(plan.overflowItems, {T(2), N(3)}), "card: nested items count toward card slots");
+    }
+    // Removing / adding nested items compacts / reflows without holes.
+    {
+        auto removed = w11card::MergeDesiredItems({T(1), T(2)}, {1, 2});
+        CHECK(eq(removed, {T(1), T(2)}), "card: removed nested leaves compact apps");
+        auto added = w11card::MergeDesiredItems({T(1), N(5), T(2)}, {1, 2});
+        CHECK(eq(added, {T(1), N(5), T(2)}), "card: added nested inserted in its gap");
+        auto shrunk = w11card::MergeDesiredItems({T(1), N(5), T(2)}, {1});
+        CHECK(eq(shrunk, {T(1), N(5)}), "card: moved-out tile removed, nested remains without hole");
+    }
+    // Moved-out / moved-in apps around nested items, ordering and dedup.
+    {
+        auto out = w11card::MergeDesiredItems({T(1), N(1), T(2), N(2), T(3)}, {1, 3});
+        CHECK(eq(out, {T(1), N(1), N(2), T(3)}), "card: removed middle tile compacts while nested stays");
+        auto in = w11card::MergeDesiredItems({T(1), N(1), T(2)}, {1, 3, 2});
+        CHECK(eq(in, {T(1), N(1), T(3), T(2)}), "card: desired tile order enforced, nested keeps gap");
+        auto dedup = w11card::MergeDesiredItems({T(1)}, {1, 2, 1, 0, 2});
+        CHECK(eq(dedup, {T(1), T(2)}), "card: desired AppIds deduplicated and zero ignored");
+        auto stale = w11card::MergeDesiredItems({T(7), T(1), N(4)}, {1, 2});
+        CHECK(eq(stale, {T(1), N(4), T(2)}), "card: stale tile dropped, new tile added");
+    }
+    // Nested inside old overflow / idempotence / 4-item boundary.
+    {
+        auto ov = w11card::PlanCardLayout({T(1), T(2), T(3), N(8), T(4)}, {1, 2, 3, 4}, true);
+        CHECK(ov.overflow && eq(ov.topSlots, {T(1), T(2), T(3)}) && eq(ov.overflowItems, {N(8), T(4)}), "card: nested in overflow stays visible in stack");
+        auto eff = w11card::MergeDesiredItems({T(1), N(2), T(3)}, {1, 3});
+        auto again = w11card::MergeDesiredItems(eff, {1, 3});
+        CHECK(eq(again, eff), "card: merge idempotent");
+        auto p4 = w11card::PlanCardLayout({N(1), T(1), N(2), T(2)}, {1, 2}, true);
+        CHECK(!p4.overflow && p4.topSlots.size() == 4 && eq(p4.topSlots, {N(1), T(1), N(2), T(2)}) && p4.overflowItems.empty(), "card: <=4 effective items drop overflow");
+        auto empty = w11card::PlanCardLayout({}, {}, true);
+        CHECK(empty.topSlots.empty() && !empty.overflow && empty.overflowItems.empty(), "card: empty input yields empty layout");
+    }
+    // Group Apps merge: suite first/middle preserved while tiles move.
+    {
+        auto merged = w11card::MergeDesiredItems({N(1), T(1), N(2), T(2), T(3)}, {2, 3});
+        CHECK(eq(merged, {N(1), N(2), T(2), T(3)}), "card: group merge keeps nested order when tiles removed");
+        auto movedIn = w11card::MergeDesiredItems({T(1), N(1), T(2)}, {1, 2, 3});
+        CHECK(eq(movedIn, {T(1), N(1), T(2), T(3)}), "card: group merge appends moved-in tile after existing gaps");
+    }
+}
+
 static void TestImageLimits() {
     CHECK(!w11img::FileSizeAllowed(0), "image empty file rejected");
     CHECK(w11img::FileSizeAllowed(1) && w11img::FileSizeAllowed(w11img::kMaxFileBytes), "image file size boundary");
@@ -826,6 +908,7 @@ int main() {
     TestAppRegistry();
     TestCategoryModel();
     TestCategoryModelIntegration();
+    TestCardLayout();
     TestImageLimits();
     TestCryptoAndPolicy();
     TestLifecycleCore();

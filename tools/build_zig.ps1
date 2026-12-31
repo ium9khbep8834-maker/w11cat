@@ -82,6 +82,7 @@ $dllSources = @(
     (Join-Path $root 'src\w11cat\model\json.cpp'),
     (Join-Path $root 'src\w11cat\model\app_registry.cpp'),
     (Join-Path $root 'src\w11cat\model\category_model.cpp'),
+    (Join-Path $root 'src\w11cat\model\card_layout.cpp'),
     (Join-Path $root 'src\w11cat\storage\config_store.cpp'),
     (Join-Path $root 'src\w11cat\ui\image_loader.cpp'),
     (Join-Path $root 'src\w11cat\w11cat.cpp')

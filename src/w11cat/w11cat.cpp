@@ -80,6 +80,7 @@ namespace wst = winrt::Windows::Storage;
 #include "model/json.h"
 #include "model/app_registry.h"
 #include "model/category_model.h"
+#include "model/card_layout.h"
 #include "storage/config_store.h"
 #include "ui/image_loader.h"
 #include "runtime/lifecycle_core.h"
@@ -242,6 +243,8 @@ static std::map<int, std::wstring> g_nativeNames;          // catId -> native di
 // g_appVms 仅保存当前快照中 AppId -> WinRT VM 强引用，两者都由 g_cfgMu 保护。
 static AppRegistry g_appRegistry;
 static std::map<AppId, wf::IInspectable> g_appVms;
+// Native overflow stack object per card key (reused across syncs; cleared on reset).
+static std::map<std::wstring, wf::IInspectable> g_cardStackCache;
 static wuxc::MenuFlyout g_activeMenu{nullptr};
 static wf::IAsyncOperation<wuxc::ContentDialogResult> g_pendingDialogOp{nullptr};
 static wuxc::ContentDialog g_currentDialog{nullptr};
@@ -357,7 +360,6 @@ static std::wstring GetAppName(wf::IInspectable const& vm) {
     if (!vm) return L"";
     return GetAppNameByClass(winrt::get_abi(vm), ClassOfObj(vm));
 }
-
 // ============================================================ Hook: get_DisplayName
 static std::wstring GroupKeyOf(void* self) {
     if (!g_getCategoryId || !self) return L"";
@@ -530,6 +532,7 @@ static void ReadGroupApps(void* groupAbi, std::vector<std::pair<AppId, void*>>& 
     }
 }
 static void SetGroupApps(void* groupAbi, std::vector<AppId> const& desired, bool keepFolders) {
+    (void)keepFolders;
     if (!g_getApps || !groupAbi) return;
     void* appsRaw = nullptr;
     if (g_getApps(groupAbi, &appsRaw) != 0 || !appsRaw) return;
@@ -537,28 +540,56 @@ static void SetGroupApps(void* groupAbi, std::vector<AppId> const& desired, bool
     winrt::attach_abi(appsInsp, appsRaw);
     auto vec = appsInsp.try_as<wfc::IVector<wf::IInspectable>>();
     if (!vec) return;
-    // 目标列表：先保留原生的非磁贴元素（套件/文件夹槽位），再接目标应用
+
+    // 当前分组项：普通应用磁贴映射为 AppId；套件/文件夹等非磁贴对象作为不透明嵌套项保留，
+    // 并按原位置（与保留磁贴之间的间隔）合并，不再一律挪到最前。
+    std::vector<w11card::SeqItem> curSeq;
+    std::vector<wf::IInspectable> opaqueObjs;
+    uint32_t nestedCount = 0;
+    uint32_t n = vec.Size();
+    for (uint32_t i = 0; i < n; i++) {
+        wf::IInspectable el = vec.GetAt(i);
+        if (!el) continue;
+        std::wstring cls = ClassOfObj(el);
+        if (IsTileClass(cls)) {
+            AppId id = FindAppIdByVmAbiLocked(winrt::get_abi(el));
+            if (id != 0) {
+                w11card::SeqItem s;
+                s.kind = w11card::SeqItem::Kind::Tile;
+                s.appId = id;
+                curSeq.push_back(s);
+                continue;
+            }
+            // 未登记的磁贴对象：无法映射为 AppId，但也不应静默丢弃
+        }
+        w11card::SeqItem s;
+        s.kind = w11card::SeqItem::Kind::Nested;
+        s.opaqueId = (uint32_t)opaqueObjs.size();
+        opaqueObjs.push_back(el);
+        curSeq.push_back(s);
+        nestedCount++;
+    }
+    std::vector<w11card::SeqItem> merged = w11card::MergeDesiredItems(curSeq, desired);
     std::vector<void*> wantAbis;
     std::vector<wf::IInspectable> wantObjs;
-    if (keepFolders) {
-        uint32_t n = vec.Size();
-        for (uint32_t i = 0; i < n; i++) {
-            wf::IInspectable el = vec.GetAt(i);
-            if (!IsTileClass(ClassOfObj(el))) {
-                wantAbis.push_back(winrt::get_abi(el));
-                wantObjs.push_back(el);
-            }
+    uint32_t wantTiles = 0;
+    uint32_t wantNested = 0;
+    for (auto const& it : merged) {
+        wf::IInspectable obj{nullptr};
+        if (it.kind == w11card::SeqItem::Kind::Tile) {
+            obj = VmForAppIdLocked(it.appId);
+            if (obj) wantTiles++;
+        } else if (it.opaqueId < opaqueObjs.size()) {
+            obj = opaqueObjs[it.opaqueId];
+            if (obj) wantNested++;
         }
-    }
-    for (AppId id : desired) {
-        wf::IInspectable vm = VmForAppIdLocked(id);
-        if (!vm) continue;
-        void* a = winrt::get_abi(vm);
+        if (!obj) continue;
+        void* a = winrt::get_abi(obj);
         bool dup = false;
         for (auto w : wantAbis) { if (w == a) { dup = true; break; } }
         if (dup) continue;
         wantAbis.push_back(a);
-        wantObjs.push_back(vm);
+        wantObjs.push_back(obj);
     }
     // 增量同步：先删掉目标里没有的项（从尾往前），再逐位置补齐/替换。
     // 不能整体清空重建 —— 集合一旦瞬时为空，原生展开的分类视图会立刻收起，
@@ -581,8 +612,10 @@ static void SetGroupApps(void* groupAbi, std::vector<AppId> const& desired, bool
         }
     }
     while (vec.Size() > (uint32_t)wantObjs.size()) vec.RemoveAt(vec.Size() - 1);
-    Log(L"[apply] group %p synced -> %d apps (diff)", groupAbi, (int)wantObjs.size());
+    Log(L"[apply] group %p synced -> %d items (%u apps, %u nested) (diff)", groupAbi, (int)wantObjs.size(),
+        wantTiles, wantNested);
 }
+
 static wf::IInspectable CreateGroup(std::wstring const& name, std::vector<AppId> const& appIds) {
     if (!g_createInst || !g_createSelf || !g_getApps) return nullptr;
     void* resolver = ReadGlobalPtr(RVA_GLOBAL_RESOLVER);
@@ -703,6 +736,7 @@ static void ApplyPass() {
                 break;
             }
             uint32_t m = appsVec.Size();
+            uint32_t nestedCount = 0;
             for (uint32_t j = 0; j < m; j++) {
                 wf::IInspectable app = appsVec.GetAt(j);
                 if (!app) {
@@ -711,7 +745,7 @@ static void ApplyPass() {
                     break;
                 }
                 std::wstring cls = ClassOfObj(app);
-                if (!IsTileClass(cls)) continue;
+                if (!IsTileClass(cls)) { nestedCount++; continue; }
                 void* vmAbi = winrt::get_abi(app);
                 if (!vmAbi) {
                     complete = false;
@@ -733,6 +767,15 @@ static void ApplyPass() {
                 s.obsIndices.push_back(idx);
             }
             if (!complete) break;
+            {
+                std::wstring sig = std::to_wstring(m) + L"/" + std::to_wstring(s.appNames.size()) + L"/" + std::to_wstring(nestedCount);
+                static std::map<int, std::wstring> lastNativeCounts;
+                if (lastNativeCounts[cat] != sig) {
+                    lastNativeCounts[cat] = sig;
+                    Log(L"[apply] native cat=%d '%ls' items=%u apps=%u nested=%u", cat, s.name.c_str(), m,
+                        (unsigned)s.appNames.size(), nestedCount);
+                }
+            }
             snaps.push_back(std::move(s));
         }
 
@@ -1033,53 +1076,182 @@ static void ClearVector(wfc::IObservableVector<wf::IInspectable> const& v) {
     while (v.Size() > 0) v.RemoveAt(v.Size() - 1);
 }
 
+static bool RewriteVectorItems(wfc::IVector<wf::IInspectable> const& vec,
+                               std::vector<wf::IInspectable> const& items, bool& changed) {
+    changed = false;
+    uint32_t cur = vec.Size();
+    bool same = cur == (uint32_t)items.size();
+    if (same) {
+        for (uint32_t i = 0; i < cur; i++) {
+            auto e = vec.GetAt(i);
+            if (!e || winrt::get_abi(e) != winrt::get_abi(items[i])) { same = false; break; }
+        }
+    }
+    if (same) return true;
+    try {
+        while (vec.Size() > 0) vec.RemoveAt(vec.Size() - 1);
+        for (auto const& o : items) vec.Append(o);
+        changed = true;
+        return true;
+    } catch (hresult_error const& e) {
+        Log(L"[card] stack rewrite failed hresult 0x%08X", (unsigned)e.code().value);
+        return false;
+    } catch (...) {
+        Log(L"[card] stack rewrite failed (unknown exception)");
+        return false;
+    }
+}
+
 static void SyncCardItems(wuxc::ItemsControl ic, void* groupAbi, std::wstring const& key) {
     (void)groupAbi;
+    // Snapshot desired AppIds/VM references and current VM->AppId map under g_cfgMu,
+    // then do pure layout computation and WinRT sync outside the lock.
     std::vector<AppId> wantIds;
-    std::vector<wf::IInspectable> want;
-    bool dirty = false;
+    std::vector<AppId> desiredIds;
+    std::map<AppId, wf::IInspectable> desiredVms;
+    std::map<void*, AppId> abiToId;
+    wf::IInspectable cachedStack{nullptr};
     {
         std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
-        dirty = g_dirtyKeys.count(key) > 0;
-        if (!dirty) return;
+        if (g_dirtyKeys.count(key) == 0) return;
         wantIds = DesiredAppIdsFor(key);
         for (AppId id : wantIds) {
             wf::IInspectable vm = VmForAppIdLocked(id);
-            if (vm) want.push_back(vm);
+            if (vm) {
+                desiredVms[id] = vm;
+                desiredIds.push_back(id);
+            }
         }
+        for (auto const& kv : g_appVms) {
+            if (kv.second) abiToId[winrt::get_abi(kv.second)] = kv.first;
+        }
+        auto itCache = g_cardStackCache.find(key);
+        if (itCache != g_cardStackCache.end()) cachedStack = itCache->second;
     }
     auto src = ic.ItemsSource();
     auto ov = src.try_as<wfc::IObservableVector<wf::IInspectable>>();
     if (!ov) return;
-    uint32_t n = (uint32_t)want.size();
-    uint32_t cur = ov.Size();
-    // 原生的「多余应用堆叠」是一个非磁贴的嵌套集合，必须原样保留它的对象身份，否则模板不渲染
-    bool hasStack = false;
+
+    auto isOverflowClass = [](std::wstring const& cls) {
+        return !IsTileClass(cls) && cls.find(L"IObservableVector") != std::wstring::npos;
+    };
+
+    std::vector<w11card::SeqItem> curSeq;
+    std::vector<wf::IInspectable> opaqueObjs;
+    uint32_t unknownTiles = 0;
+    auto addPreviewItem = [&](wf::IInspectable const& el) {
+        if (!el) return;
+        std::wstring cls = ClassOfObj(el);
+        if (IsTileClass(cls)) {
+            auto it = abiToId.find(winrt::get_abi(el));
+            if (it != abiToId.end()) {
+                w11card::SeqItem s;
+                s.kind = w11card::SeqItem::Kind::Tile;
+                s.appId = it->second;
+                curSeq.push_back(s);
+                return;
+            }
+            if (cls == L"StartMenu.AllAppsTileViewModel") {
+                // Unmappable regular tile: never leave it as a blank slot.
+                unknownTiles++;
+                return;
+            }
+            // SuiteTile / preview wrapper: preserve as opaque nested item.
+        }
+        w11card::SeqItem s;
+        s.kind = w11card::SeqItem::Kind::Nested;
+        s.opaqueId = (uint32_t)opaqueObjs.size();
+        opaqueObjs.push_back(el);
+        curSeq.push_back(s);
+    };
+
     wf::IInspectable stackObj{nullptr};
+    bool stackFound = false;
+    uint32_t cur = ov.Size();
     for (uint32_t i = 0; i < cur; i++) {
         auto el = ov.GetAt(i);
         std::wstring cls = ClassOfObj(el);
-        if (IsTileClass(cls)) continue;
-        if (cls.find(L"IObservableVector") == std::wstring::npos) continue;
-        hasStack = true;
-        stackObj = el;
-        break;
-    }
-    bool overflow = n > 4 && hasStack;
-    uint32_t tileCount = overflow ? 3u : (n > 4 ? 4u : n);
-    uint32_t targetSize = tileCount + (overflow ? 1u : 0u);
-    bool same = cur == targetSize;
-    if (same) {
-        for (uint32_t i = 0; i < tileCount; i++) {
-            if (winrt::get_abi(ov.GetAt(i)) != winrt::get_abi(want[i])) { same = false; break; }
+        if (isOverflowClass(cls)) {
+            if (!stackFound) {
+                stackFound = true;
+                stackObj = el;
+                // Flatten the native overflow stack items into the effective preview order.
+                try {
+                    auto iv = el.try_as<wfc::IVector<wf::IInspectable>>();
+                    if (iv) {
+                        uint32_t inner = iv.Size();
+                        for (uint32_t k = 0; k < inner; k++) addPreviewItem(iv.GetAt(k));
+                    }
+                } catch (hresult_error const& e) {
+                    Log(L"[card] stack read failed key=%ls hresult 0x%08X", key.c_str(), (unsigned)e.code().value);
+                } catch (...) { LogUnknownException(__LINE__); }
+                continue;
+            }
+            // Any additional nested vector is treated as an opaque nested item.
         }
-        if (same && overflow && winrt::get_abi(ov.GetAt(tileCount)) != winrt::get_abi(stackObj)) same = false;
+        addPreviewItem(el);
     }
-    if (same) return;
-    ClearVector(ov);
-    for (uint32_t i = 0; i < tileCount; i++) ov.Append(want[i]);
-    if (overflow) ov.Append(stackObj);
-    Log(L"[card] sync key=%ls tiles=%u overflow=%d (desired=%u)", key.c_str(), tileCount, overflow ? 1 : 0, n);
+    if (!stackObj) stackObj = cachedStack;
+    if (stackFound && stackObj) {
+        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+        g_cardStackCache[key] = stackObj;
+    }
+    wfc::IVector<wf::IInspectable> stackVec{nullptr};
+    if (stackObj) stackVec = stackObj.try_as<wfc::IVector<wf::IInspectable>>();
+    bool hasUsableStack = stackVec != nullptr;
+
+    w11card::CardLayout plan = w11card::PlanCardLayout(curSeq, desiredIds, hasUsableStack);
+    auto resolveItems = [&](std::vector<w11card::SeqItem> const& seq) {
+        std::vector<wf::IInspectable> out;
+        for (auto const& it : seq) {
+            if (it.kind == w11card::SeqItem::Kind::Tile) {
+                auto f = desiredVms.find(it.appId);
+                if (f != desiredVms.end() && f->second) out.push_back(f->second);
+            } else if (it.opaqueId < opaqueObjs.size() && opaqueObjs[it.opaqueId]) {
+                out.push_back(opaqueObjs[it.opaqueId]);
+            }
+        }
+        return out;
+    };
+    std::vector<wf::IInspectable> topObjs = resolveItems(plan.topSlots);
+    std::vector<wf::IInspectable> overflowObjs = resolveItems(plan.overflowItems);
+
+    bool changed = false;
+    if (plan.overflow && stackVec) {
+        bool stackChanged = false;
+        if (!RewriteVectorItems(stackVec, overflowObjs, stackChanged)) {
+            // Fallback: keep the native stack object but leave its previous content.
+        }
+        if (stackChanged) changed = true;
+    }
+    std::vector<wf::IInspectable> target = topObjs;
+    if (plan.overflow && stackObj) target.push_back(stackObj);
+
+    bool sameTop = ov.Size() == (uint32_t)target.size();
+    if (sameTop) {
+        for (uint32_t i = 0; i < ov.Size(); i++) {
+            auto e = ov.GetAt(i);
+            if (!e || winrt::get_abi(e) != winrt::get_abi(target[i])) { sameTop = false; break; }
+        }
+    }
+    if (!sameTop) {
+        try {
+            ClearVector(ov);
+            for (auto const& o : target) ov.Append(o);
+            changed = true;
+        } catch (hresult_error const& e) {
+            Log(L"[card] sync failed key=%ls hresult 0x%08X", key.c_str(), (unsigned)e.code().value);
+            return;
+        }
+    }
+    if (changed) {
+        uint32_t nestedInTop = 0;
+        for (auto const& it : plan.topSlots) if (it.kind == w11card::SeqItem::Kind::Nested) nestedInTop++;
+        std::wstring suffix = unknownTiles ? (L", droppedUnknown=" + std::to_wstring(unknownTiles)) : L"";
+        Log(L"[card] sync key=%ls top=%u nested=%u overflow=%d overflowItems=%u (desired=%u%ls)",
+            key.c_str(), (unsigned)topObjs.size(), nestedInTop, plan.overflow ? 1 : 0,
+            (unsigned)overflowObjs.size(), (unsigned)desiredIds.size(), suffix.c_str());
+    }
 }
 
 static void UpdateCard(wux::DependencyObject cardDo) {
@@ -2764,6 +2936,7 @@ static void ResetRuntimeStateForInit() {
     g_nativeNames.clear();
     g_appRegistry.Clear();
     g_appVms.clear();
+    g_cardStackCache.clear();
     g_activeMenu = nullptr;
     g_pendingDialogOp = nullptr;
     g_currentDialog = nullptr;

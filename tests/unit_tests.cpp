@@ -12,6 +12,7 @@
 #include "model/app_registry.h"
 #include "model/category_model.h"
 #include "model/card_layout.h"
+#include "model/startmenu_classes.h"
 #include "platform/file_utils.h"
 #include "storage/config_store.h"
 #include "image_limits.h"
@@ -822,6 +823,17 @@ static void TestCardLayout() {
     }
 }
 
+static void TestStartMenuClasses() {
+    CHECK(w11sm::IsTileClass(L"StartMenu.AllAppsTileViewModel"), "sm: regular app tile class recognized");
+    CHECK(w11sm::IsTileClass(L"StartMenu.AllAppsSuiteTileViewModel"), "sm: suite tile class recognized");
+    CHECK(!w11sm::IsTileClass(L"StartMenu.AllAppsSuiteViewModel"), "sm: raw suite container is not an app tile");
+    CHECK(!w11sm::IsTileClass(L"Windows.Foundation.Collections.IObservableVector`1<StartMenu.IAllAppsItemViewModel>"), "sm: nested vector is not a tile");
+    CHECK(w11sm::IsOverflowStackClass(L"Windows.Foundation.Collections.IObservableVector`1<StartMenu.IAllAppsItemViewModel>"), "sm: overflow stack class recognized");
+    CHECK(!w11sm::IsOverflowStackClass(L"StartMenu.AllAppsTileViewModel"), "sm: app tile is not overflow stack");
+    CHECK(!w11sm::IsOverflowStackClass(L"StartMenu.AllAppsSuiteTileViewModel"), "sm: suite tile is not overflow stack");
+    CHECK(!w11sm::IsOverflowStackClass(L""), "sm: empty class is not overflow stack");
+}
+
 static void TestImageLimits() {
     CHECK(!w11img::FileSizeAllowed(0), "image empty file rejected");
     CHECK(w11img::FileSizeAllowed(1) && w11img::FileSizeAllowed(w11img::kMaxFileBytes), "image file size boundary");
@@ -909,6 +921,7 @@ int main() {
     TestCategoryModel();
     TestCategoryModelIntegration();
     TestCardLayout();
+    TestStartMenuClasses();
     TestImageLimits();
     TestCryptoAndPolicy();
     TestLifecycleCore();

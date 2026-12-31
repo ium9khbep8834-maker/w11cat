@@ -79,6 +79,7 @@ $log = Join-Path $build "${OutName}_zig_build.log"
 $dllSources = @(
     (Join-Path $root 'src\w11cat\core\log.cpp'),
     (Join-Path $root 'src\w11cat\platform\file_utils.cpp'),
+    (Join-Path $root 'src\w11cat\platform\winrt_class.cpp'),
     (Join-Path $root 'src\w11cat\model\json.cpp'),
     (Join-Path $root 'src\w11cat\model\app_registry.cpp'),
     (Join-Path $root 'src\w11cat\model\category_model.cpp'),

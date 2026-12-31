@@ -77,10 +77,12 @@ namespace wst = winrt::Windows::Storage;
 
 #include "core/log.h"
 #include "platform/file_utils.h"
+#include "platform/winrt_class.h"
 #include "model/json.h"
 #include "model/app_registry.h"
 #include "model/category_model.h"
 #include "model/card_layout.h"
+#include "model/startmenu_classes.h"
 #include "storage/config_store.h"
 #include "ui/image_loader.h"
 #include "runtime/lifecycle_core.h"
@@ -295,23 +297,9 @@ static T Borrow(void* abi) {
     }
     return obj;
 }
-static std::wstring ClassOfAbi(void* abi) {
-    if (!abi) return L"";
-    try {
-        wf::IInspectable insp{nullptr};
-        winrt::copy_from_abi(insp, abi);
-        return std::wstring(winrt::get_class_name(insp).c_str());
-    } catch (...) { return L""; }
-}
-static std::wstring ClassOfObj(wf::IInspectable const& o) {
-    try {
-        if (!o) return L"";
-        return std::wstring(winrt::get_class_name(o).c_str());
-    } catch (...) { return L""; }
-}
-static bool IsTileClass(std::wstring const& cls) {
-    return cls == L"StartMenu.AllAppsTileViewModel" || cls == L"StartMenu.AllAppsSuiteTileViewModel";
-}
+using w11platform::ClassOfAbi;
+using w11platform::ClassOfObj;
+using w11sm::IsTileClass;
 static std::wstring TakeHStringRaw(void* raw) {
     HSTRING h = (HSTRING)raw;
     if (!h) return L"";
@@ -1132,10 +1120,6 @@ static void SyncCardItems(wuxc::ItemsControl ic, void* groupAbi, std::wstring co
     auto ov = src.try_as<wfc::IObservableVector<wf::IInspectable>>();
     if (!ov) return;
 
-    auto isOverflowClass = [](std::wstring const& cls) {
-        return !IsTileClass(cls) && cls.find(L"IObservableVector") != std::wstring::npos;
-    };
-
     std::vector<w11card::SeqItem> curSeq;
     std::vector<wf::IInspectable> opaqueObjs;
     uint32_t unknownTiles = 0;
@@ -1171,7 +1155,7 @@ static void SyncCardItems(wuxc::ItemsControl ic, void* groupAbi, std::wstring co
     for (uint32_t i = 0; i < cur; i++) {
         auto el = ov.GetAt(i);
         std::wstring cls = ClassOfObj(el);
-        if (isOverflowClass(cls)) {
+        if (w11sm::IsOverflowStackClass(cls)) {
             if (!stackFound) {
                 stackFound = true;
                 stackObj = el;

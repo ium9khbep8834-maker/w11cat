@@ -228,3 +228,9 @@ watcher（`w11cat-watch.exe`）：`watch/w11cat_watch.cpp` + `sha256.h`、`injec
 - **测试**：`UNIT_TESTS pass=357 fail=0`（+24）、`SECURITY_TESTS pass=43`、`WATCHER_TESTS pass=4`、`BOOTSTRAP_TESTS pass=6`、`INSTALL_TESTS pass=407`、`LIFECYCLE_TEST PASS`、`ALL_TESTS_PASSED`。
 - **构建**：DLL `843264` 字节，SHA-256 `b0356e5ddc3282b8eda73e35c512b0b6a030bd53357a28e2a03227e44b9aafea`；watcher 随内嵌哈希重建（逻辑/ABI 未改）；`verify_release.ps1` 仍为阶段边界下 1 项预期失败（dist 未更新）。
 - **实机**：Win11 26300 / StartMenu.dll 2610.22004.400.0：修复前 `开发人员工具`/`其他`/`娱乐(原生)`/`ai` 缺失嵌套槽位或空白；修复后上述卡片 4 槽紧凑（开发人员工具=2 应用+套件磁贴+堆叠；其他=3+堆叠4；娱乐=Game Bar+Steam 文件夹板+UU远程+堆叠；ai=3+堆叠）；打开原生「娱乐」内部显示正常（Game Bar 带子标签、Steam 文件夹板），点击 Steam 可进入并显示 Steam / Steam Support Center；右键移动 DeepSeek 出 ai 后堆叠与分组同步更新无空白/重复；未改动的分类不触碰。细节与未覆盖项见 `docs/audit-stage4.md`。
+
+### 5.2 核心 DLL 分层子阶段 1：Platform 类型辅助与纯类规则
+
+- 新增 `platform/winrt_class.{h,cpp}`（`ClassOfAbi`/`ClassOfObj`，仅依赖 WinRT Foundation，无状态）与 `model/startmenu_classes.h`（`IsTileClass`/`IsOverflowStackClass` 纯内联规则，离线可测）。
+- `w11cat.cpp` 移除内联重复定义并以 using/命名空间调用；`SyncCardItems` 堆叠判断改用 `w11sm::IsOverflowStackClass`；依赖方向 `w11cat.cpp → platform/model`，无反向依赖/环。
+- 构建源加入 `platform/winrt_class.cpp`；单测新增 `TestStartMenuClasses` 8 项 → `UNIT_TESTS pass=365 fail=0`，其余 security 43 / watcher 4 / bootstrap 6 / install 407 / lifecycle PASS；DLL `844288` 字节 `b38b58e656d1e0be805d69b9f5494812649bbb4913cd1344f7cf188ebcb930f0`；实机冒烟通过，无回归。

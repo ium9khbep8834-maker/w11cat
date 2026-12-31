@@ -137,3 +137,49 @@
 - 未在实机动态执行「新增/移除嵌套套件」（套件由 Windows 根据应用包/组合生成，无法用现有配置操作直接增删）；该矩阵由 `TestCardLayout` 纯逻辑测试覆盖（新增/移除/移位/混合/溢出）。
 - 未做长时间浸泡；start menu 多次打开/关闭、宿主重启、迁移移动操作期间无崩溃/无 `stack rewrite failed`。
 - 未覆盖多显示器/不同 DPI/其他 Windows build 的 Suite 对象布局差异；代码对 Suite/嵌套项按不透明对象保留，不依赖固定展开数量。
+
+## 二、核心 DLL 分层（子阶段 1）：Platform 类型辅助与纯类分类
+
+### 2.1 拆分前调用链与依赖
+
+`w11cat.cpp` 内联定义并直接调用：
+- `ClassOfAbi(void*)` / `ClassOfObj(wf::IInspectable const&)`：读取 WinRT 运行时类名（`winrt::get_class_name`），被 Hook 回调、数据采集、卡片同步、菜单/对话框命中判断等约 60 处调用；
+- `IsTileClass(wstring const&)`：纯字符串判断普通磁贴/套件磁贴类名；
+- `SyncCardItems` 内局部 `isOverflowClass` lambda：用 `IsTileClass` + 字符串包含 `IObservableVector` 判断原生堆叠对象。
+
+这些函数不持有状态、不依赖全局变量，但分别属于平台 WinRT 适配与纯规则，混在 UI 集成主文件中无法独立测试或被新模块复用。
+
+### 2.2 模块边界与接口
+
+新增两个小模块（不改变行为）：
+
+1. **Platform 层** `src/w11cat/platform/winrt_class.h/.cpp`
+   - `w11platform::ClassOfAbi(void*) -> std::wstring`
+   - `w11platform::ClassOfObj(wf::IInspectable const&) -> std::wstring`
+   - 职责：仅做 WinRT 运行时类名读取，null/异常返回空串，不持有状态；依赖 `winrt/base.h` + `Windows.Foundation`。
+   - 线程安全：无共享状态，任意线程可调用（内部 WinRT 调用由现有调用方保证上下文）。
+2. **Model 层纯规则** `src/w11cat/model/startmenu_classes.h`
+   - `w11sm::IsTileClass(cls)`（普通磁贴与套件磁贴类名）
+   - `w11sm::IsOverflowStackClass(cls)`（非磁贴且含 `IObservableVector`）
+   - 头文件内联纯函数，零 WinRT 依赖，可被离线单测直接覆盖。
+
+`w11cat.cpp` 以 `using w11platform::ClassOfAbi/ClassOfObj; using w11sm::IsTileClass;` 接入；`SyncCardItems` 使用 `w11sm::IsOverflowStackClass`，移除局部 lambda。
+
+### 2.3 拆分后依赖方向
+
+`w11cat.cpp`（UI/Integration） → `platform/winrt_class`（Platform，仅依赖 WinRT Foundation） 与 `model/startmenu_classes.h`（Model，纯字符串）；反向无依赖，无环。未修改 Hook/RVA/ABI/MinHook/watcher/安装卸载/配置。
+
+### 2.4 改动文件与测试
+
+- 新增 `src/w11cat/platform/winrt_class.h/.cpp`、`src/w11cat/model/startmenu_classes.h`；
+- `src/w11cat/w11cat.cpp` 删除重复定义并接入新模块；
+- `tools/build_zig.ps1` DLL 源加入 `platform/winrt_class.cpp`；
+- `tests/unit_tests.cpp` 新增 `TestStartMenuClasses` 8 项断言（普通磁贴/套件磁贴/原始 Suite 容器/嵌套堆叠对象识别与互斥）；
+- 构建：DLL `844288` 字节，SHA-256 `b38b58e656d1e0be805d69b9f5494812649bbb4913cd1344f7cf188ebcb930f0`；watcher 随内嵌哈希重建（逻辑/ABI 未改）。
+- 完整测试：`UNIT_TESTS pass=365 fail=0`（+8）、`SECURITY_TESTS pass=43`、`WATCHER_TESTS pass=4`、`BOOTSTRAP_TESTS pass=6`、`INSTALL_TESTS pass=407`、`LIFECYCLE_TEST PASS`、`ALL_TESTS_PASSED`；`verify_release.ps1` 仍 1 项阶段边界预期失败（dist 未更新）。
+- 实机冒烟（Win11 26300，临时包）：重新安装新 DLL/watcher 后打开开始菜单，卡片布局与 P0 修复一致（`开发人员工具`/`其他`/`娱乐`/`ai` 4 槽紧凑、嵌套项正常），日志无 `stack rewrite failed` / 异常，未出现崩溃或回归（截图 `build/s4_split1_smoke.png` / `s4_split1_zoom.png`，未提交）。
+
+### 2.5 提交记录
+
+- P0：`732b0a73b5545b480c2e4ffd1d8cd47358a5661e`
+- 本子阶段（分层 1）提交见下方 Git 记录（独立 commit，仅本模块拆分与测试/文档）。

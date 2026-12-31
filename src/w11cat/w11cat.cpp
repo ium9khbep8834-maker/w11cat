@@ -83,6 +83,7 @@ namespace wst = winrt::Windows::Storage;
 #include "model/json.h"
 #include "model/app_registry.h"
 #include "model/category_model.h"
+#include "model/category_tree.h"
 #include "model/card_layout.h"
 #include "model/startmenu_classes.h"
 #include "storage/config_store.h"
@@ -1007,7 +1008,17 @@ static void ApplyPass() {
         if (psig != lastPlanSig) { lastPlanSig = psig; Log(L"[plan] %ls", psig.c_str()); }
     }
     // Groups whose card ItemsSource must be owned by this DLL.
+    // Nested (hidden) custom groups have no card, so they need no card sync work.
     g_dirtyKeys = desiredState.dirtyKeys;
+    for (auto itd = g_dirtyKeys.begin(); itd != g_dirtyKeys.end();) {
+        if (IsCustomKey(*itd)) {
+            auto const* c = FindCustomByKey(*itd);
+            if (c && !IsRootParent(c->parent)) itd = g_dirtyKeys.erase(itd);
+            else ++itd;
+        } else {
+            ++itd;
+        }
+    }
 
     // 1) Fix native group app lists (plan order parallels nativeSnaps order).
     {
@@ -1054,27 +1065,39 @@ static void ApplyPass() {
         if (!plan) { Log(L"[apply] plan missing for custom '%ls'; group left untouched", key.c_str()); continue; }
         std::wstring const& groupName = plan->name;
         std::vector<AppId> const& desired = plan->appIds;
+        // 只有根级（parent == ""）自定义分类出现在开始菜单根卡片网格；
+        // 嵌套分类保留原生组对象但不上根向量（隐藏组：维持应用 VM 观测，不在根网格露面）。
+        bool isRootCat = IsRootParent(g_cfg.customs[ci].parent);
         auto it = g_customGroups.find(key);
         if (it != g_customGroups.end()) {
             void* abi = winrt::get_abi(it->second);
-            if (!VectorContainsAbi(vec, abi)) {
+            if (isRootCat && !VectorContainsAbi(vec, abi)) {
                 g_customPtrToKey.erase(abi);
                 g_customGroups.erase(it);
                 it = g_customGroups.end();
-                Log(L"[apply] custom group '%ls' vanished from vector, recreating", groupName.c_str());
+                Log(L"[apply] root custom group '%ls' vanished from vector, recreating", groupName.c_str());
             }
         }
         if (it == g_customGroups.end()) {
             wf::IInspectable grp = CreateGroup(groupName, desired);
             if (!grp) { customScope.fail(); continue; }
             void* abi = winrt::get_abi(grp);
-            vec.Append(grp);
+            if (isRootCat) vec.Append(grp);
             g_customGroups[key] = grp;
             g_customPtrToKey[abi] = key;
             w11perf::Add("custom.created", 1);
-            Log(L"[apply] created custom group '%ls' key=%ls apps=%d abi=%p", groupName.c_str(), key.c_str(), (int)desired.size(), abi);
+            Log(L"[apply] created %ls custom group '%ls' key=%ls apps=%d abi=%p",
+                isRootCat ? L"visible" : L"hidden", groupName.c_str(), key.c_str(), (int)desired.size(), abi);
         } else {
             void* abi = winrt::get_abi(it->second);
+            if (isRootCat && !VectorContainsAbi(vec, abi)) {
+                vec.Append(it->second);
+                Log(L"[apply] custom group '%ls' promoted to visible", groupName.c_str());
+            } else if (!isRootCat && VectorContainsAbi(vec, abi)) {
+                RemoveFromVector(vec, abi);
+                w11ui::ForgetCardSyncKey(key);
+                Log(L"[apply] custom group '%ls' demoted to hidden", groupName.c_str());
+            }
             std::vector<std::pair<AppId, void*>> cur;
             ReadGroupApps(abi, cur);
             bool same = cur.size() == desired.size();
@@ -1490,31 +1513,43 @@ static void ApplyIcon(std::wstring const& key, std::wstring const& path, std::ws
     Log(L"[cfg] Icon %ls hasPath=%d hasGlyph=%d", key.c_str(), safePath.empty() ? 0 : 1, g.empty() ? 0 : 1);
     SaveConfigLocked();
 }
-static void CreateCustomCategory(std::wstring const& name) {
+static void CreateCustomCategory(std::wstring const& name, std::wstring const& parentKey) {
     std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
     std::wstring id = NewCustomId();
-    ConfigCreateCustom(g_cfg, id, name);
-    Log(L"[cfg] CreateCustom '%ls' id=%ls", name.c_str(), id.c_str());
+    TreeResult r = CreateCustomUnder(g_cfg, id, name, parentKey);
+    if (!r.ok) {
+        Log(L"[cfg] CreateCustom failed name='%ls' parent=%ls reason=%ls", name.c_str(), parentKey.c_str(), r.error.c_str());
+        return;
+    }
+    Log(L"[cfg] CreateCustom '%ls' id=%ls parent=%ls", name.c_str(), id.c_str(), parentKey.c_str());
     SaveConfigLocked();
 }
 static void DeleteCustomCategory(std::wstring const& key) {
     std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
-    ConfigDeleteCustom(g_cfg, key);
-    g_cfg.icons.erase(key);
-    Log(L"[cfg] DeleteCustom %ls", key.c_str());
+    TreeResult r = DeleteCustom(g_cfg, key, false);
+    if (!r.ok) {
+        Log(L"[cfg] DeleteCustom %ls failed: %ls", key.c_str(), r.error.c_str());
+        return;
+    }
+    Log(L"[cfg] DeleteCustom %ls (children promoted, apps moved to parent)", key.c_str());
+    SaveConfigLocked();
+}
+static void MoveCustomCategory(std::wstring const& key, std::wstring const& newParent) {
+    std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+    TreeResult r = MoveCustom(g_cfg, key, newParent);
+    if (!r.ok) {
+        Log(L"[cfg] MoveCustom %ls -> '%ls' failed: %ls", key.c_str(), newParent.c_str(), r.error.c_str());
+        return;
+    }
+    Log(L"[cfg] MoveCustom %ls -> '%ls'", key.c_str(), newParent.c_str());
     SaveConfigLocked();
 }
 static std::vector<std::pair<std::wstring, std::wstring>> ListCategories() {
     std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+    std::vector<std::pair<std::wstring, std::wstring>> natives;
+    for (auto const& kv : g_nativeNames) natives.emplace_back(KeyForCat(kv.first), kv.second);
     std::vector<std::pair<std::wstring, std::wstring>> out;
-    for (auto const& kv : g_nativeNames) {
-        std::wstring key = KeyForCat(kv.first);
-        std::wstring name = kv.second;
-        auto rn = g_cfg.renames.find(key);
-        if (rn != g_cfg.renames.end() && !rn->second.empty()) name = rn->second;
-        out.emplace_back(key, name);
-    }
-    for (auto const& c : g_cfg.customs) out.emplace_back(CustomKey(c.id), c.name);
+    for (auto const& t : ListCategoryTargets(g_cfg, natives, L"")) out.emplace_back(t.key, t.label);
     return out;
 }
 
@@ -1917,36 +1952,35 @@ static void ShowRemoveAppsDialog(std::wstring key) {
     });
 }
 
-static void ShowNewCategoryDialog() {
+static void ShowNewCategoryDialog(std::wstring const& parentKey) {
+    std::wstring parentName;
+    if (!parentKey.empty()) parentName = CurrentDisplayNameFor(parentKey);
     auto panel = MakePanel();
-    panel.Children().Append(MakeHint(L"输入新分类的名称（创建后可在卡片右键菜单中添加应用、设置图标）："));
+    if (parentKey.empty()) {
+        panel.Children().Append(MakeHint(L"输入新分类的名称（创建后可在卡片右键菜单中添加应用、设置图标）："));
+    } else {
+        panel.Children().Append(MakeHint(L"在「" + parentName + L"」内新建子分类，输入子分类的名称："));
+    }
     wuxc::TextBox tb;
     // 灰色占位文字：不真正预填文字，用户直接输入即可覆盖；不输入直接点「创建」则沿用该名字
     tb.PlaceholderText(L"我的分类");
     panel.Children().Append(tb);
     wuxc::ContentDialog dlg;
-    dlg.Title(box_value(hstring(L"新建自定义分类")));
+    dlg.Title(box_value(hstring(parentKey.empty() ? L"新建自定义分类" : L"新建子分类")));
     dlg.Content(panel);
     dlg.PrimaryButtonText(L"创建");
     dlg.CloseButtonText(L"取消");
     dlg.DefaultButton(wuxc::ContentDialogButton::Primary);
-    ShowDialog(dlg, [tb](wuxc::ContentDialogResult r) {
+    ShowDialog(dlg, [tb, parentKey](wuxc::ContentDialogResult r) {
         if (r != wuxc::ContentDialogResult::Primary) return;
         std::wstring nn = tb.Text().c_str();
         TrimW(nn);
         if (nn.empty()) nn = L"我的分类";
         {
             std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
-            // 同名时自动加序号，避免出现两个同名分类
-            std::wstring base = nn;
-            int suffix = 2;
-            for (;;) {
-                bool dup = false;
-                for (auto& c : g_cfg.customs) if (c.name == nn) { dup = true; break; }
-                if (!dup) break;
-                nn = base + L" " + std::to_wstring(suffix++).c_str();
-            }
-            CreateCustomCategory(nn);
+            // 同一父级下同名时自动加序号，避免出现两个同名兄弟分类
+            nn = UniqueSiblingName(g_cfg, parentKey, nn);
+            CreateCustomCategory(nn, parentKey);
         }
         CommitChange();
     });
@@ -1954,8 +1988,18 @@ static void ShowNewCategoryDialog() {
 
 static void ShowDeleteDialog(std::wstring key) {
     std::wstring name = CurrentDisplayNameFor(key);
+    size_t childCount = 0;
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+        childCount = ChildKeysOf(g_cfg, key).size();
+    }
     auto panel = MakePanel();
-    panel.Children().Append(MakeHint(L"确定要删除自定义分类「" + name + L"」吗？\n其中的应用将恢复到系统原有分类中。"));
+    if (childCount > 0) {
+        panel.Children().Append(MakeHint(L"确定要删除自定义分类「" + name + L"」吗？\n它的 " + std::to_wstring(childCount) +
+                                          L" 个子分类会提升到上一级，其中的应用归属保持不变。"));
+    } else {
+        panel.Children().Append(MakeHint(L"确定要删除自定义分类「" + name + L"」吗？\n其中的应用将恢复到系统原有分类中。"));
+    }
     wuxc::ContentDialog dlg;
     dlg.Title(box_value(hstring(L"删除分类")));
     dlg.Content(panel);
@@ -1994,6 +2038,19 @@ static wuxc::MenuFlyoutItem MakeMenuItem(std::wstring const& text, std::wstring 
 }
 // 追加「将 app 移动到其它分类」的扁平菜单项（系统 XAML 的 MenuFlyout 不支持二级菜单再嵌套二级菜单，故平铺）
 static void AppendMoveTargetItems(wfc::IVector<wuxc::MenuFlyoutItemBase> const& items, std::wstring const& key, std::wstring const& appName) {
+    {
+        auto appCopy = appName;
+        items.Append(MakeMenuItem(L"恢复到系统原分类（根）", L"", [appCopy]() {
+            {
+                std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+                RestoreAppToNative(g_cfg, appCopy);
+                Log(L"[cfg] RestoreApp '%ls' -> native", appCopy.c_str());
+                SaveConfigLocked();
+            }
+            CommitChange();
+        }));
+        items.Append(wuxc::MenuFlyoutSeparator());
+    }
     for (auto const& t : ListCategories()) {
         if (t.first == key) continue;
         auto appCopy = appName;
@@ -2164,9 +2221,42 @@ static void AppendCategoryActions(wfc::IVector<wuxc::MenuFlyoutItemBase> const& 
     if (isCustom) {
         auto k = key;
         items.Append(MakeMenuItem(L"删除分类…", L"\uE74D", [k]() { ShowDeleteDialog(k); }));
+        // 移动到：目标列表带完整路径（多层同名的分类不会混淆），不含自身及其子树
+        std::vector<std::pair<std::wstring, std::wstring>> natives;
+        for (auto const& kv : g_nativeNames) natives.emplace_back(KeyForCat(kv.first), kv.second);
+        std::vector<CategoryTarget> targets;
+        std::wstring curParent;
+        {
+            std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+            targets = ListCategoryTargets(g_cfg, natives, key);
+            curParent = ParentKeyOf(g_cfg, key);
+        }
+        wuxc::MenuFlyoutSubItem moveSub;
+        moveSub.Text(L"移动到");
+        if (!curParent.empty()) {
+            auto k2 = key;
+            moveSub.Items().Append(MakeMenuItem(L"根目录（顶级分类）", L"", [k2]() {
+                MoveCustomCategory(k2, L"");
+                CommitChange();
+            }));
+        }
+        for (auto const& t : targets) {
+            if (t.key == curParent) continue;
+            auto k2 = key;
+            auto tk = t.key;
+            moveSub.Items().Append(MakeMenuItem(t.label, L"", [k2, tk]() {
+                MoveCustomCategory(k2, tk);
+                CommitChange();
+            }));
+        }
+        if (moveSub.Items().Size() > 0) items.Append(moveSub);
     }
     items.Append(wuxc::MenuFlyoutSeparator());
-    items.Append(MakeMenuItem(L"新建分类…", L"\uE710", []() { ShowNewCategoryDialog(); }));
+    {
+        auto k = key;
+        items.Append(MakeMenuItem(L"新建子分类…", L"\uE710", [k]() { ShowNewCategoryDialog(k); }));
+    }
+    items.Append(MakeMenuItem(L"新建分类…", L"\uE710", []() { ShowNewCategoryDialog(L""); }));
 }
 
 // 用现代 ShowAt(target, FlyoutShowOptions) 弹出菜单（与原生 StartMenu 的调用方式一致）。
@@ -2228,7 +2318,7 @@ static void PostUi(std::function<void()> fn) {
 // 「全部 / 类别」网格空白处（含卡片间隙与标题栏）右键：弹出「新建分类…」
 static void ShowBlankAreaMenu(wux::FrameworkElement anchor, wf::Point const& pt) {
     wuxc::MenuFlyout menu;
-    menu.Items().Append(MakeMenuItem(L"新建分类…", L"\uE710", []() { ShowNewCategoryDialog(); }));
+    menu.Items().Append(MakeMenuItem(L"新建分类…", L"\uE710", []() { ShowNewCategoryDialog(L""); }));
     g_activeMenu = menu;
     ShowMenuAt(menu, anchor, pt);
 }

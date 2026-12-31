@@ -2,9 +2,9 @@
     "formatVersion":  1,
     "product":  "w11cat",
     "version":  "1.1.0",
-    "sourceCommit":  "bb15946ed6f7175fe80ae5210c98fe3d19ffb4d1",
+    "sourceCommit":  "5c3416a7c79ec6a533f8315f8049b888666b8d27",
     "keyId":  "w11cat-release-2026-rsa2048",
-    "buildId":  "2026-12-31T07:12:06Z",
+    "buildId":  "2026-12-31T07:14:31Z",
     "buildConfig":  "Release|x86_64-windows-gnu|cppwinrt|-O2",
     "toolchain":  {
                       "zig":  "0.15.2",
@@ -13,8 +13,8 @@
     "artifacts":  {
                       "zip":  {
                                   "name":  "w11cat-1.1.0.zip",
-                                  "size":  859704,
-                                  "sha256":  "3207f38f9a10032bc1c1684f6b1367319199fff090147664ac2b0d46340b0d32"
+                                  "size":  860235,
+                                  "sha256":  "cd54a22d3b28cc269f539d6c01e0fdecdc66f3566bc33585c91db3e22eccc167"
                               },
                       "w11cat.dll":  {
                                          "size":  967680,

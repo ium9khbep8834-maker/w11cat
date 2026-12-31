@@ -1,8 +1,8 @@
 {
     "product":  "w11cat",
     "version":  "1.1.0",
-    "sourceCommit":  "bb15946ed6f7175fe80ae5210c98fe3d19ffb4d1",
-    "builtAtUtc":  "2026-12-31T07:12:06Z",
+    "sourceCommit":  "5c3416a7c79ec6a533f8315f8049b888666b8d27",
+    "builtAtUtc":  "2026-12-31T07:14:31Z",
     "buildConfiguration":  "Release",
     "sourceTreeClean":  true,
     "buildArgs":  "-target x86_64-windows-gnu -std=c++20 -O2 -shared -DUNICODE -D_UNICODE (see tools/build_zig.ps1)",
@@ -36,9 +36,10 @@
                          "mode":  "fixed-version-raw",
                          "tag":  "v1.1.0",
                          "bootstrap":  "dist/bootstrap.ps1",
-                         "bootstrapSha256":  "5ca556d28a489d7ca23dd3ecc8789573316e0c05917e980801eea700f1ce869e",
+                         "bootstrapSha256":  "eb5d054c0b5a4e2ee1858da3d8a4177f9d0549ce87708eee9bed8cf0429169ab",
                          "sources":  [
-                                         "https://raw.githubusercontent.com/ium9khbep8834-maker/w11cat/v1.1.0/dist"
+                                         "https://raw.githubusercontent.com/ium9khbep8834-maker/w11cat/v1.1.0/dist",
+                                         "https://api.github.com/repos/ium9khbep8834-maker/w11cat/contents/dist"
                                      ],
                          "mirrors":  [
 

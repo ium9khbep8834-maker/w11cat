@@ -9,10 +9,10 @@ try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
 
 $ScriptVersion = '1.1.0'
-$ExpectedSourceCommit = 'bb15946ed6f7175fe80ae5210c98fe3d19ffb4d1'
+$ExpectedSourceCommit = '5c3416a7c79ec6a533f8315f8049b888666b8d27'
 $ExpectedKeyId = 'w11cat-release-2026-rsa2048'
 $PublicKeyB64 = 'PFJTQUtleVZhbHVlPjxNb2R1bHVzPnhkWDRLa1VQcXFMSHhSUDlKOGhTWm1jY2RJNkdnS2NVUlA0QlJlR1VWZEo4dDZMUDFQTGJIOU1qODNCbHVXU0dUL1MyQ2wxMDhyZG8weWRZUDdGdGo3elErNlRIZG1TLzh0SkErTk4yRW5WT21lVjVyOW5vcHhycURoblU1YUIxSkpVa3BWZVRIaTNrR3dORFo0Vk9LV1N0OUNRWEtIREdwd2pBOEhmQ1ZjN3NyQWdMTkNya3BIUzc0bGZ4VjBRdk9LalJWcFI2aVJKd2cwTWdiOE1va0I0d1hTaGNQOW5kMnZQbDk2WjdoWUxGREZ5a0ZyaklxNCsveHUwbHpvU1VIS2hGbzk1Y3FqTmtDd1VQd2dSL0xEbTBDVEk1dHVLYnN0TTJvWnlMb3l5clNrTTdubGJBQ0NjUlB5Nm1qc1kwRFIyU0llZjI0MWVQdTI4N3o4cTZrUT09PC9Nb2R1bHVzPjxFeHBvbmVudD5BUUFCPC9FeHBvbmVudD48L1JTQUtleVZhbHVlPg=='
-$Sources = @('https://raw.githubusercontent.com/ium9khbep8834-maker/w11cat/v1.1.0/dist')
+$Sources = @('https://raw.githubusercontent.com/ium9khbep8834-maker/w11cat/v1.1.0/dist', 'https://api.github.com/repos/ium9khbep8834-maker/w11cat/contents/dist')
 
 function Write-Info([string]$t) { Write-Host ('  ' + $t) -ForegroundColor Gray }
 function Write-Ok([string]$t) { Write-Host ('  ✓ ' + $t) -ForegroundColor Green }
@@ -38,8 +38,15 @@ function Download-File {
     if (Test-Path -LiteralPath $Dest) { Remove-Item -LiteralPath $Dest -Force -ErrorAction SilentlyContinue }
     $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
     if (-not (Test-Path -LiteralPath $curl -PathType Leaf)) { $curl = 'curl.exe' }
+    $extraArgs = @()
+    if ($Url.StartsWith('https://api.github.com/')) {
+        $sep = '?'
+        if ($Url.Contains('?')) { $sep = '&' }
+        $Url = $Url + $sep + 'ref=v' + $ScriptVersion
+        $extraArgs = @('-H', 'Accept: application/vnd.github.raw', '-H', 'User-Agent: w11cat-installer')
+    }
     $curlArgs = @('-fsSL', '--proto', '=https,file', '--proto-redir', '=https',
-        '--connect-timeout', '10', '--max-time', [string]$MaxTimeSec, '-o', $Dest, $Url)
+        '--connect-timeout', '10', '--max-time', [string]$MaxTimeSec) + $extraArgs + @('-o', $Dest, $Url)
     try {
         $old = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'

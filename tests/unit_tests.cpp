@@ -12,6 +12,7 @@
 #include "model/app_registry.h"
 #include "model/category_model.h"
 #include "model/category_tree.h"
+#include "model/panel_nav.h"
 #include "model/card_layout.h"
 #include "model/startmenu_classes.h"
 #include "platform/file_utils.h"
@@ -1201,6 +1202,150 @@ static void TestCategoryTreePersistence() {
     g_cfgPath.clear();
 }
 
+
+// ---- Stage 7.2-C1: panel navigation state (view-only) ----
+static void TestPanelNav() {
+    Config cfg;
+    CreateCustomUnder(cfg, L"a", L"A", L"");
+    CreateCustomUnder(cfg, L"a1", L"A1", L"custom:a");
+    CreateCustomUnder(cfg, L"a11", L"A11", L"custom:a1");
+    CreateCustomUnder(cfg, L"b", L"B", L"");
+
+    // existence / classification
+    CHECK(PanelCategoryExists(cfg, L"custom:a"), "nav: existing custom key");
+    CHECK(PanelCategoryExists(cfg, L"cat:16"), "nav: native key accepted");
+    CHECK(!PanelCategoryExists(cfg, L"custom:zz"), "nav: missing custom key rejected");
+    CHECK(!PanelCategoryExists(cfg, L"cat:01"), "nav: malformed native key rejected");
+    CHECK(!PanelCategoryExists(cfg, L""), "nav: empty key rejected");
+
+    // start
+    PanelNav nav;
+    unsigned long long g0 = nav.gen;
+    CHECK(!PanelNavStart(nav, cfg, L"custom:zz"), "nav: start on missing key rejected");
+    CHECK(!nav.active && nav.stack.empty() && nav.gen == g0, "nav: rejected start leaves state untouched");
+    CHECK(PanelNavStart(nav, cfg, L"custom:a"), "nav: start on root category");
+    CHECK(nav.active && nav.rootKey == L"custom:a", "nav: rootKey recorded");
+    CHECK(PanelNavCurrent(nav) == L"custom:a" && PanelNavDepth(nav) == 1, "nav: initial depth 1");
+    CHECK(!PanelNavCanGoBack(nav), "nav: cannot go back at depth 1");
+    CHECK(nav.gen > g0, "nav: start bumps generation");
+
+    // push validation (only direct children of the displayed node)
+    {
+        PanelNav idle;
+        CHECK(!PanelNavPush(idle, cfg, L"custom:a1"), "nav: push before start rejected (inactive)");
+    }
+    CHECK(!PanelNavPush(nav, cfg, L"custom:a"), "nav: push current itself rejected");
+    CHECK(!PanelNavPush(nav, cfg, L"custom:b"), "nav: push sibling/non-child rejected");
+    CHECK(!PanelNavPush(nav, cfg, L"custom:a11"), "nav: push grandchild rejected");
+    CHECK(!PanelNavPush(nav, cfg, L"custom:zz"), "nav: push missing rejected");
+    CHECK(PanelNavCurrent(nav) == L"custom:a", "nav: rejected pushes did not move");
+    CHECK(PanelNavPush(nav, cfg, L"custom:a1"), "nav: push direct child");
+    CHECK(PanelNavCurrent(nav) == L"custom:a1" && PanelNavDepth(nav) == 2 && PanelNavCanGoBack(nav), "nav: depth 2 after push");
+    CHECK(PanelNavPush(nav, cfg, L"custom:a11"), "nav: push grandchild from child");
+    CHECK(PanelNavCurrent(nav) == L"custom:a11" && PanelNavDepth(nav) == 3, "nav: depth 3");
+
+    // menu context capture / stale rejection
+    PanelMenuCtx c11 = PanelNavCaptureMenu(nav);
+    CHECK(c11.valid && c11.key == L"custom:a11", "nav: menu ctx captures current key");
+    CHECK(PanelNavMenuStillValid(nav, cfg, c11), "nav: fresh menu ctx valid");
+    CHECK(PanelNavBack(nav, cfg), "nav: back from depth 3");
+    CHECK(PanelNavCurrent(nav) == L"custom:a1", "nav: back lands on parent");
+    CHECK(!PanelNavMenuStillValid(nav, cfg, c11), "nav: stale ctx invalid after navigation");
+    PanelMenuCtx c1 = PanelNavCaptureMenu(nav);
+    CHECK(PanelNavMenuStillValid(nav, cfg, c1), "nav: fresh ctx at depth 2 valid");
+    // config change without navigation does not make a ctx silently point elsewhere
+    {
+        Config tmp = cfg;
+        tmp.customs.erase(std::remove_if(tmp.customs.begin(), tmp.customs.end(),
+                                         [](CustomCategory const& c) { return c.id == L"a1"; }), tmp.customs.end());
+        CHECK(!PanelNavMenuStillValid(nav, tmp, c1), "nav: ctx invalid when its category vanished");
+    }
+
+    // back / root / bounds
+    CHECK(PanelNavBack(nav, cfg), "nav: back to root");
+    CHECK(PanelNavCurrent(nav) == L"custom:a" && PanelNavDepth(nav) == 1 && nav.active, "nav: at root depth 1");
+    unsigned long long gBefore = nav.gen;
+    CHECK(!PanelNavBack(nav, cfg), "nav: back at root rejected");
+    CHECK(nav.gen == gBefore && PanelNavCurrent(nav) == L"custom:a", "nav: rejected back leaves state untouched");
+
+    // parent resolution for "new subcategory"
+    std::wstring parent;
+    {
+        PanelNav inactive;
+        CHECK(PanelNavParentForCreate(inactive, cfg, parent) && parent.empty(), "nav: root view creates at root");
+    }
+    CHECK(PanelNavParentForCreate(nav, cfg, parent) && parent == L"custom:a", "nav: active root panel creates under it");
+    PanelNav deep;
+    PanelNavStart(deep, cfg, L"custom:a");
+    PanelNavPush(deep, cfg, L"custom:a1");
+    PanelNavPush(deep, cfg, L"custom:a11");
+    CHECK(PanelNavParentForCreate(deep, cfg, parent) && parent == L"custom:a11", "nav: deep panel creates under displayed node");
+    // invalid/vanished current must be rejected, never fall back to root
+    PanelNav broken;
+    broken.active = true; broken.stack = {L"custom:ghost"};
+    parent = L"should-not-change";
+    CHECK(!PanelNavParentForCreate(broken, cfg, parent), "nav: invalid current rejected (no root fallback)");
+    CHECK(parent == L"should-not-change", "nav: rejected parent resolution does not modify output");
+    // explicit card target
+    CHECK(PanelNavParentForCard(cfg, L"custom:a1", parent) && parent == L"custom:a1", "nav: card-target parent");
+    CHECK(!PanelNavParentForCard(cfg, L"custom:ghost", parent), "nav: missing card target rejected");
+    CHECK(!PanelNavParentForCard(cfg, L"", parent), "nav: empty card target rejected");
+
+    // reconcile after delete: walk back to surviving ancestor
+    {
+        PanelNav r;
+        PanelNavStart(r, cfg, L"custom:a");
+        PanelNavPush(r, cfg, L"custom:a1");
+        PanelNavPush(r, cfg, L"custom:a11");
+        Config c2 = cfg;
+        c2.customs.erase(std::remove_if(c2.customs.begin(), c2.customs.end(),
+                                        [](CustomCategory const& c) { return c.id == L"a11"; }), c2.customs.end());
+        PanelNavReconcile(r, c2);
+        CHECK(r.active && PanelNavCurrent(r) == L"custom:a1" && PanelNavDepth(r) == 2, "nav: reconcile after child deleted falls to parent");
+        Config c3 = c2;
+        c3.customs.erase(std::remove_if(c3.customs.begin(), c3.customs.end(),
+                                        [](CustomCategory const& c) { return c.id == L"a1"; }), c3.customs.end());
+        PanelNavReconcile(r, c3);
+        CHECK(r.active && PanelNavCurrent(r) == L"custom:a" && PanelNavDepth(r) == 1, "nav: reconcile after parent deleted falls to root of session");
+        Config c4 = c3;
+        c4.customs.erase(std::remove_if(c4.customs.begin(), c4.customs.end(),
+                                        [](CustomCategory const& c) { return c.id == L"a"; }), c4.customs.end());
+        PanelNavReconcile(r, c4);
+        CHECK(!r.active && r.stack.empty() && r.rootKey.empty(), "nav: reconcile after session root deleted -> inactive");
+    }
+
+    // reconcile after move: chain follows real parents, root follows new chain
+    {
+        PanelNav r;
+        PanelNavStart(r, cfg, L"custom:a");
+        PanelNavPush(r, cfg, L"custom:a1");
+        Config c2 = cfg;
+        for (auto& c : c2.customs) if (c.id == L"a1") c.parent = L"custom:b";
+        PanelNavReconcile(r, c2);
+        CHECK(r.active && PanelNavCurrent(r) == L"custom:a1", "nav: moved node stays current");
+        CHECK(r.stack.size() == 2 && r.stack[0] == L"custom:b" && r.stack[1] == L"custom:a1", "nav: stack rebuilt along new parent chain");
+        CHECK(r.rootKey == L"custom:b", "nav: rootKey follows new chain");
+    }
+
+    // reconcile is idempotent when nothing changed; rename keeps navigation
+    {
+        PanelNav r;
+        PanelNavStart(r, cfg, L"custom:a");
+        PanelNavPush(r, cfg, L"custom:a1");
+        unsigned long long gg = r.gen;
+        PanelNavReconcile(r, cfg);
+        CHECK(r.gen == gg && PanelNavCurrent(r) == L"custom:a1", "nav: reconcile no-op when consistent");
+        Config c2 = cfg;
+        for (auto& c : c2.customs) if (c.id == L"a1") c.name = L"Renamed";
+        PanelNavReconcile(r, c2);
+        CHECK(r.gen == gg && PanelNavCurrent(r) == L"custom:a1", "nav: rename keeps navigation");
+    }
+
+    // reset clears everything
+    PanelNavReset(deep);
+    CHECK(!deep.active && deep.stack.empty() && deep.rootKey.empty(), "nav: reset clears state");
+}
+
 int main() {
     TestJson();
     TestJsonStrict();
@@ -1212,6 +1357,7 @@ int main() {
     TestCategoryModelIntegration();
     TestCategoryTree();
     TestCategoryTreePersistence();
+    TestPanelNav();
     TestCardLayout();
     TestStartMenuClasses();
     TestImageLimits();

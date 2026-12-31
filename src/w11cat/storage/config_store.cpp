@@ -1,5 +1,6 @@
 #include "storage/config_store.h"
 #include "core/log.h"
+#include "model/category_tree.h"
 #include "model/json.h"
 #include "platform/file_utils.h"
 #include <algorithm>
@@ -100,6 +101,13 @@ void ParseConfigFields(JVal const& root, Config& cfg) {
             c.name = U82W(e.str("name"));
             if (!IsValidCustomId(c.id) || c.name.empty() || c.name.size() > kMaxNameLen) continue;
             if (seenIds.count(c.id)) continue;
+            // v3 optional "parent": "" | "cat:<N>" | "custom:<id>". Malformed values
+            // fall back to root; dangling links are repaired by NormalizeCategoryTree.
+            if (auto const* par = e.get("parent"); par && par->t == JVal::T::Str) {
+                std::wstring p = U82W(par->s);
+                if (p == L"" || (p.size() <= kMaxKeyLen && IsValidParentSpec(p))) c.parent = p;
+                else Log(L"[cfg] custom id=%ls has malformed parent spec; treated as root", c.id.c_str());
+            }
             if (auto const* apps = e.get("apps"); apps && apps->t == JVal::T::Arr) {
                 for (auto const& a : apps->a) {
                     if (c.apps.size() >= kMaxAppsPerCustom) break;
@@ -199,7 +207,23 @@ ConfigLoadStatus LoadConfigLocked() {
     } else {
         version = 1; // legacy config without version field
     }
+    // Pre-migration backup (once per on-disk version, never overwrites an older
+    // backup). The live file itself stays byte-identical until the user's first
+    // save, which writes the current schema.
+    if (version < kCurrentConfigVersion) {
+        std::wstring bak = g_cfgPath + L".v" + std::to_wstring(version) + L".bak";
+        if (GetFileAttributesW(bak.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            if (CopyFileW(g_cfgPath.c_str(), bak.c_str(), TRUE)) Log(L"[cfg] pre-migration backup -> %ls", bak.c_str());
+            else Log(L"[cfg] pre-migration backup failed -> %ls err=%lu", bak.c_str(), GetLastError());
+        }
+    }
     ParseConfigFields(root, g_cfg);
+    // Repair dangling / cyclic / too-deep parent links; valid nodes and user data
+    // are preserved and every repair is logged.
+    {
+        std::vector<std::wstring> warns = NormalizeCategoryTree(g_cfg);
+        for (auto const& w : warns) Log(L"[cfg] category tree normalized: %ls", w.c_str());
+    }
     if (version < kCurrentConfigVersion) {
         Log(L"[cfg] migrated config from version %d to %d in memory (written on next save)", version, kCurrentConfigVersion);
         return ConfigLoadStatus::Migrated;
@@ -212,7 +236,8 @@ std::string SerializeConfigLocked() {
     for (size_t i = 0; i < g_cfg.customs.size(); i++) {
         auto const& c = g_cfg.customs[i];
         if (i) j += ",";
-        j += "\n    {\"id\": \"" + JEsc(W2U8(c.id)) + "\", \"name\": \"" + JEsc(W2U8(c.name)) + "\", \"apps\": [";
+        j += "\n    {\"id\": \"" + JEsc(W2U8(c.id)) + "\", \"name\": \"" + JEsc(W2U8(c.name)) +
+             "\", \"parent\": \"" + JEsc(W2U8(c.parent)) + "\", \"apps\": [";
         for (size_t k = 0; k < c.apps.size(); k++) {
             if (k) j += ", ";
             j += "\"" + JEsc(W2U8(c.apps[k])) + "\"";

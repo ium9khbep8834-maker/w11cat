@@ -7,6 +7,9 @@
 struct CustomCategory {
     std::wstring id;
     std::wstring name;
+    // Parent link: "" (root), "custom:<id>" or "cat:<N>". Single source of truth
+    // for the category tree; children are always derived from this field.
+    std::wstring parent;
     std::vector<std::wstring> apps;
 };
 struct Config {
@@ -27,7 +30,9 @@ enum class ConfigLoadStatus {
     UnsupportedVersion,  // file from a newer version preserved untouched; read-only defaults
 };
 
-constexpr int kCurrentConfigVersion = 2;
+// v3 adds CustomCategory::parent (nested categories). v1/v2 load unchanged with
+// parent == "" and are written back as v3 on the next user-initiated save.
+constexpr int kCurrentConfigVersion = 3;
 
 extern std::recursive_mutex g_cfgMu;
 extern Config g_cfg;

@@ -7,13 +7,15 @@
 struct CustomCategory {
     std::wstring id;
     std::wstring name;
+    std::wstring parent; // "" = root; "cat:<N>" native category; "custom:<id>" custom category
     std::vector<std::wstring> apps;
 };
 struct Config {
     // In-memory config always reflects the current schema (kCurrentConfigVersion).
-    // Older on-disk versions (v1 / legacy without version) are migrated on load;
+    // Older on-disk versions (v1 / v2 / legacy without version) are migrated on load;
     // newer unknown versions put the store into read-only recovery mode.
     std::vector<CustomCategory> customs;
+    std::map<std::wstring, std::vector<std::wstring>> appOrder;          // groupKey -> explicit app display order
     std::map<std::wstring, std::wstring> renames;                        // catKey -> display name
     std::map<std::wstring, std::pair<std::wstring, std::wstring>> icons; // catKey -> {path, glyph}
     std::map<std::wstring, std::wstring> appDest;                        // appName -> catKey | "none"
@@ -27,7 +29,7 @@ enum class ConfigLoadStatus {
     UnsupportedVersion,  // file from a newer version preserved untouched; read-only defaults
 };
 
-constexpr int kCurrentConfigVersion = 2;
+constexpr int kCurrentConfigVersion = 3;
 
 extern std::recursive_mutex g_cfgMu;
 extern Config g_cfg;

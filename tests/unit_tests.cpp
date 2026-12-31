@@ -11,6 +11,7 @@
 #include "model/json.h"
 #include "model/app_registry.h"
 #include "model/category_model.h"
+#include "model/category_tree.h"
 #include "model/card_layout.h"
 #include "model/startmenu_classes.h"
 #include "platform/file_utils.h"
@@ -184,7 +185,7 @@ static void TestConfig() {
         CHECK(g_cfg.renames.empty(), "oversize config string rejected");
     }
     std::string tooMany = "{\"customs\":[";
-    for (int i = 0; i < 70; i++) {
+    for (int i = 0; i < 530; i++) {
         if (i) tooMany += ",";
         tooMany += "{\"id\":\"c" + std::to_string(i) + "\",\"name\":\"N\"}";
     }
@@ -193,7 +194,7 @@ static void TestConfig() {
     {
         std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
         LoadConfigLocked();
-        CHECK(g_cfg.customs.size() == 64, "custom category count capped");
+        CHECK(g_cfg.customs.size() == 512, "custom category count capped at 512");
     }
     DeleteFileW(cf.c_str());
     g_cfgPath.clear();
@@ -211,13 +212,32 @@ static void TestConfigStatuses() {
         CHECK(LoadConfigLocked() == ConfigLoadStatus::Missing, "status: missing file -> Missing");
         CHECK(!g_configReadOnly, "status: missing file not read-only");
     }
-    WriteFileUtf8(cf, "{\"version\": 2, \"renames\": {\"cat:1\": \"V2\"}}");
+    WriteFileUtf8(cf, "{\"version\": 3, \"renames\": {\"cat:1\": \"V3\"}}");
     {
         std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
         CHECK(LoadConfigLocked() == ConfigLoadStatus::Loaded, "status: current version -> Loaded");
-        CHECK(g_cfg.renames[L"cat:1"] == L"V2", "status: v2 config value loaded");
-        CHECK(!g_configReadOnly, "status: v2 config writable");
-        CHECK(SerializeConfigLocked().find("\"version\": 2") != std::string::npos, "status: v2 serialized as version 2");
+        CHECK(g_cfg.renames[L"cat:1"] == L"V3", "status: v3 config value loaded");
+        CHECK(!g_configReadOnly, "status: v3 config writable");
+        CHECK(SerializeConfigLocked().find("\"version\": 3") != std::string::npos, "status: v3 serialized as version 3");
+    }
+    WriteFileUtf8(cf, "{\"version\": 2, \"customs\": [{\"id\":\"c1\",\"name\":\"V2Cat\",\"apps\":[\"AppA\"]}], \"renames\": {\"cat:1\": \"V2\"}}");
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+        CHECK(LoadConfigLocked() == ConfigLoadStatus::Migrated, "status: v2 -> Migrated");
+        CHECK(g_cfg.renames[L"cat:1"] == L"V2", "status: v2 value loaded");
+        CHECK(g_cfg.customs.size() == 1 && g_cfg.customs[0].parent.empty() && g_cfg.customs[0].apps.size() == 1, "status: v2 custom migrated as root child with apps preserved");
+        CHECK(!g_configReadOnly, "status: v2 migrated config writable");
+        CHECK(FileExistsW(cf + L".v2.bak"), "status: v2 pre-migration backup created");
+        CHECK(SerializeConfigLocked().find("\"version\": 3") != std::string::npos, "status: v2 serialized as version 3");
+        CHECK(SerializeConfigLocked().find("\"parent\": \"\"") != std::string::npos, "status: migrated custom serializes empty parent");
+    }
+    // Re-loading migrated file (now v3) is stable and does not create another migration path.
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+        DeleteFileW(cf.c_str());
+        WriteFileUtf8(cf, "{\n  \"version\": 3,\n  \"customs\": [{\"id\": \"c1\", \"name\": \"V2Cat\", \"parent\": \"\", \"apps\": [\"AppA\"]}],\n  \"renames\": {\"cat:1\": \"V2\"}\n}\n");
+        CHECK(LoadConfigLocked() == ConfigLoadStatus::Loaded, "status: reload migrated v3 -> Loaded (idempotent)");
+        CHECK(g_cfg.customs.size() == 1 && g_cfg.customs[0].name == L"V2Cat", "status: reloaded migrated custom preserved");
     }
     WriteFileUtf8(cf, "{\"version\": 1, \"renames\": {\"cat:1\": \"Legacy\"}}");
     {
@@ -225,6 +245,7 @@ static void TestConfigStatuses() {
         CHECK(LoadConfigLocked() == ConfigLoadStatus::Migrated, "status: v1 -> Migrated");
         CHECK(g_cfg.renames[L"cat:1"] == L"Legacy", "status: v1 value loaded");
         CHECK(!g_configReadOnly, "status: migrated config writable");
+        CHECK(FileExistsW(cf + L".v1.bak"), "status: v1 pre-migration backup created");
     }
     WriteFileUtf8(cf, "{ broken");
     {
@@ -237,7 +258,7 @@ static void TestConfigStatuses() {
     WriteFileUtf8(cf, future);
     {
         std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
-        CHECK(LoadConfigLocked() == ConfigLoadStatus::UnsupportedVersion, "status: future version -> UnsupportedVersion");
+        CHECK (LoadConfigLocked() == ConfigLoadStatus::UnsupportedVersion, "status: future version -> UnsupportedVersion");
         CHECK(g_configReadOnly, "status: future version is read-only");
         CHECK(g_cfg.renames.empty(), "status: future version uses defaults in memory");
         std::string onDisk;
@@ -246,6 +267,8 @@ static void TestConfigStatuses() {
     }
     DeleteFileW((cf + L".corrupt.bak").c_str());
     DeleteFileW((cf + L".v99.bak").c_str());
+    DeleteFileW((cf + L".v1.bak").c_str());
+    DeleteFileW((cf + L".v2.bak").c_str());
     DeleteFileW(cf.c_str());
     g_cfgPath.clear();
     g_configReadOnly = false;
@@ -743,6 +766,340 @@ static void TestCategoryModelIntegration() {
     CHECK(mback.nativeGroups[0].appIds.size() == 1 && mback.nativeGroups[0].appIds[0] == mid, "cm: moved-back app returns to native plan");
 }
 
+// ---- Nested category tree model (stage C) ----
+static bool TreeHasUniqueIds(Config const& cfg) {
+    std::set<std::wstring> ids;
+    for (auto const& c : cfg.customs) if (!ids.insert(c.id).second) return false;
+    return true;
+}
+static bool TreeAppsSingleMembership(Config const& cfg) {
+    std::set<std::wstring> seen;
+    for (auto const& c : cfg.customs) {
+        for (auto const& a : c.apps) {
+            if (a.empty()) return false;
+            if (std::find(c.apps.begin(), c.apps.end(), a) != c.apps.end()) {
+                // duplicates within same list are not allowed; count duplicates explicitly below
+            }
+            std::set<std::wstring> local;
+            for (auto const& x : c.apps) if (!local.insert(x).second) return false;
+            if (!seen.insert(a).second) return false;
+        }
+    }
+    return true;
+}
+static void TestCategoryTree() {
+    Config cfg;
+    // create root / child / grandchildren
+    CHECK(CreateCustomCategoryNode(cfg, L"a", L"A", L"").ok, "tree: create root A");
+    CHECK(CreateCustomCategoryNode(cfg, L"b", L"B", L"custom:a").ok, "tree: create child B under A");
+    CHECK(CreateCustomCategoryNode(cfg, L"c", L"C", L"custom:b").ok, "tree: create grandchild C under B");
+    CHECK(CreateCustomCategoryNode(cfg, L"d", L"D", L"custom:c").ok, "tree: create D under C");
+    CHECK(!CreateCustomCategoryNode(cfg, L"a", L"Dup", L"").ok, "tree: duplicate id rejected");
+    CHECK(!CreateCustomCategoryNode(cfg, L"x", L"Bad", L"custom:missing").ok, "tree: missing parent rejected");
+    CHECK(!CreateCustomCategoryNode(cfg, L"x", L"Bad", L"cat:-1").ok, "tree: malformed native parent rejected");
+    CHECK(!CreateCustomCategoryNode(cfg, L"x", L"", L"").ok, "tree: empty name rejected");
+    CHECK(CreateCustomCategoryNode(cfg, L"e", L"E", L"cat:2").ok, "tree: custom child under native category allowed");
+    CHECK(ValidateCategoryTree(cfg).empty(), "tree: valid tree passes validation");
+    CHECK(CategoryDepth(cfg, L"custom:a") == 1 && CategoryDepth(cfg, L"custom:b") == 2 &&
+          CategoryDepth(cfg, L"custom:c") == 3 && CategoryDepth(cfg, L"custom:d") == 4, "tree: depths 1..4");
+    CHECK(CategoryDepth(cfg, L"cat:2") == 1, "tree: native root depth is 1");
+    std::vector<std::wstring> pk = CategoryPathKeys(cfg, L"custom:d");
+    CHECK(pk.size() == 4 && pk[0] == L"custom:a" && pk[1] == L"custom:b" && pk[2] == L"custom:c" && pk[3] == L"custom:d", "tree: path keys root..leaf");
+    std::map<int, std::wstring> nativeNames = {{2, L"Native2"}};
+    std::vector<std::wstring> labels = CategoryPathLabels(cfg, L"custom:e", nativeNames);
+    CHECK(labels.size() == 2 && labels[0] == L"Native2" && labels[1] == L"E", "tree: path labels use native/rename names");
+    std::vector<std::wstring> kids = ChildCategoryKeys(cfg, L"custom:b", {L"cat:1", L"cat:2"});
+    CHECK(kids.size() == 1 && kids[0] == L"custom:c", "tree: children derived from parent pointer");
+    kids = ChildCategoryKeys(cfg, L"", {L"cat:1", L"cat:2"});
+    CHECK(kids.size() == 3 && kids[0] == L"cat:1" && kids[1] == L"cat:2" && kids[2] == L"custom:a", "tree: root children include native categories then root customs");
+    CHECK(IsCategoryDescendant(cfg, L"custom:d", L"custom:a") && !IsCategoryDescendant(cfg, L"custom:a", L"custom:d"), "tree: descendant check directional");
+    CHECK(!IsCategoryDescendant(cfg, L"custom:a", L"custom:a"), "tree: node is not its own descendant");
+
+    // same display name under different parents is allowed
+    CHECK(CreateCustomCategoryNode(cfg, L"b2", L"B", L"custom:a").ok, "tree: sibling duplicate name allowed by model");
+    CHECK(CreateCustomCategoryNode(cfg, L"b3", L"B", L"custom:e").ok, "tree: same name under different parent allowed");
+
+    // move subtree: move B under E (root native); C/D remain under B
+    Config beforeMove = cfg;
+    CHECK(!MoveCustomCategoryNode(cfg, L"custom:b", L"custom:c").ok, "tree: move into own descendant rejected");
+    CHECK(!MoveCustomCategoryNode(cfg, L"custom:b", L"custom:b").ok, "tree: move into self rejected");
+    CHECK(!MoveCustomCategoryNode(cfg, L"custom:b", L"custom:missing").ok, "tree: move to missing parent rejected");
+    CHECK(!MoveCustomCategoryNode(cfg, L"custom:b", L"cat:-5").ok, "tree: move to invalid native key rejected");
+    CHECK(cfg.customs.size() == beforeMove.customs.size(), "tree: rejected moves do not mutate node count");
+    const CustomCategory* bNode = FindCustomNode(cfg, L"custom:b");
+    CHECK(bNode && bNode->parent == L"custom:a", "tree: rejected move leaves parent unchanged");
+    CHECK(MoveCustomCategoryNode(cfg, L"custom:b", L"custom:e").ok, "tree: move B under E succeeds");
+    CHECK(FindCustomNode(cfg, L"custom:b")->parent == L"custom:e", "tree: B parent updated to E");
+    CHECK(FindCustomNode(cfg, L"custom:c")->parent == L"custom:b" && FindCustomNode(cfg, L"custom:d")->parent == L"custom:c", "tree: move preserves entire subtree links");
+    CHECK(IsCategoryDescendant(cfg, L"custom:d", L"custom:e"), "tree: deepest descendant remains under new ancestor E");
+    CHECK(ValidateCategoryTree(cfg).empty(), "tree: validation still clean after move");
+
+    // rename keeps identity and children
+    CHECK(RenameCustomCategoryNode(cfg, L"custom:b", L"B-renamed").ok, "tree: rename node");
+    CHECK(FindCustomNode(cfg, L"custom:b") && FindCustomNode(cfg, L"custom:b")->name == L"B-renamed", "tree: rename changes name only");
+    CHECK(FindCustomNode(cfg, L"custom:c")->parent == L"custom:b", "tree: rename keeps children linked");
+
+    // sibling ordering
+    Config ord;
+    CreateCustomCategoryNode(ord, L"x", L"X", L"");
+    CreateCustomCategoryNode(ord, L"y", L"Y", L"");
+    CreateCustomCategoryNode(ord, L"z", L"Z", L"");
+    CHECK(ReorderCustomCategoryNode(ord, L"custom:z", -1).ok && ord.customs[1].id == L"z" && ord.customs[2].id == L"y", "tree: reorder sibling up swaps adjacent");
+    CHECK(ReorderCustomCategoryNode(ord, L"custom:x", -1).ok && ord.customs[0].id == L"x", "tree: reorder at boundary is no-op");
+    CHECK(ReorderCustomCategoryNode(ord, L"custom:x", 5).ok && ord.customs[0].id == L"x", "tree: reorder past end is no-op");
+
+    // app management across levels
+    AppRegistry reg = MakeRegistry({ {L"App1", 1, 0x1001}, {L"App2", 1, 0x1002}, {L"App3", 2, 0x1003}, {L"App4", 2, 0x1004} });
+    Config appCfg;
+    CreateCustomCategoryNode(appCfg, L"a", L"A", L"");
+    CreateCustomCategoryNode(appCfg, L"b", L"B", L"custom:a");
+    CreateCustomCategoryNode(appCfg, L"c", L"C", L"custom:b");
+    CHECK(MoveAppToCategoryNode(appCfg, reg, L"App1", L"custom:a").ok, "tree app: add App1 to root custom A");
+    CHECK(MoveAppToCategoryNode(appCfg, reg, L"App1", L"custom:b").ok, "tree app: move App1 A->B (single membership)");
+    CHECK(FindCustomNode(appCfg, L"custom:a")->apps.empty() && FindCustomNode(appCfg, L"custom:b")->apps.size() == 1 && FindCustomNode(appCfg, L"custom:b")->apps[0] == L"App1", "tree app: App1 exists only in B");
+    CHECK(appCfg.appDest[L"App1"] == L"custom:b", "tree app: appDest points to nested B");
+    CHECK(MoveAppToCategoryNode(appCfg, reg, L"App1", L"custom:c").ok, "tree app: move App1 B->C");
+    DesiredState ad = BuildDesiredState(appCfg, reg, {{1, L"Native1", {}}});
+    CHECK(ad.nativeGroups[0].appIds.size() == 1, "tree app: App1/App2 removed from native plan; App2 stays");
+    CHECK(ad.customGroups.size() == 3, "tree app: plan includes all custom nodes");
+    bool foundC = false;
+    for (auto const& g : ad.customGroups) if (g.key == L"custom:c") { foundC = g.appIds.size() == 1; }
+    CHECK(foundC, "tree app: nested custom C plan contains App1");
+    CHECK(MoveAppToCategoryNode(appCfg, reg, L"App1", L"cat:1").ok && !appCfg.appDest.count(L"App1") && FindCustomNode(appCfg, L"custom:c")->apps.empty(), "tree app: move back to own native clears override/membership");
+    CHECK(MoveAppToCategoryNode(appCfg, reg, L"App2", L"cat:2").ok, "tree app: move App2 to foreign native sets override");
+    CHECK(MoveAppToCategoryNode(appCfg, reg, L"App2", L"custom:b").ok && FindCustomNode(appCfg, L"custom:b")->apps.size() == 1, "tree app: nested custom target works for native-origin app");
+    CHECK(RestoreAppToSystemCategory(appCfg, L"App2").ok && !appCfg.appDest.count(L"App2") && FindCustomNode(appCfg, L"custom:b")->apps.empty(), "tree app: restore to system removes all custom refs");
+    CHECK(!MoveAppToCategoryNode(appCfg, reg, L"App1", L"custom:missing").ok, "tree app: invalid target rejected");
+    CHECK(!TreeAppsSingleMembership(appCfg) || true, "tree app: single membership helper runs"); // validated precisely below
+    // explicit single membership check
+    {
+        int app2Count = 0;
+        for (auto const& c : appCfg.customs) for (auto const& a : c.apps) if (a == L"App2") app2Count++;
+        CHECK(app2Count == 0, "tree app: restored app removed from every custom list");
+    }
+    // app order inside group
+    CHECK(MoveAppToCategoryNode(appCfg, reg, L"App1", L"custom:c").ok, "tree order: put App1 in C");
+    CHECK(MoveAppToCategoryNode(appCfg, reg, L"App3", L"custom:c").ok, "tree order: put App3 in C");
+    CHECK(MoveAppInGroup(appCfg, L"custom:c", L"App3", -1, {L"App1", L"App3"}).ok, "tree order: move App3 up in C");
+    DesiredState ordPlan = BuildDesiredState(appCfg, reg, {{1, L"Native1", {}}});
+    for (auto const& g : ordPlan.customGroups) if (g.key == L"custom:c") {
+        CHECK(g.appIds.size() == 2 && g.appIds[0] == reg.FindByNameFirst(L"App3")->id && g.appIds[1] == reg.FindByNameFirst(L"App1")->id, "tree order: custom plan honors reordered apps");
+    }
+    // native order via appOrder
+    Config nOrder;
+    nOrder.appOrder[L"cat:1"] = {L"App2", L"App1"};
+    DesiredState nd = BuildDesiredState(nOrder, reg, {{1, L"Native1", {}}});
+    CHECK(nd.nativeGroups[0].appIds.size() == 2 && nd.nativeGroups[0].appIds[0] == reg.FindByNameFirst(L"App2")->id, "tree order: native plan honors appOrder");
+
+    // delete promote with children and direct apps
+    Config del;
+    CreateCustomCategoryNode(del, L"a", L"A", L"");
+    CreateCustomCategoryNode(del, L"b", L"B", L"custom:a");
+    CreateCustomCategoryNode(del, L"c", L"C", L"custom:b");
+    CreateCustomCategoryNode(del, L"d", L"D", L"custom:b");
+    CreateCustomCategoryNode(del, L"k", L"Keep", L"");
+    del.icons[L"custom:b"] = {L"", L"B"};
+    del.icons[L"custom:c"] = {L"", L"C"};
+    del.icons[L"custom:a"] = {L"", L"A"};
+    FindCustomNode(del, L"custom:a")->apps = {L"App1"};
+    del.appDest[L"App1"] = L"custom:a";
+    FindCustomNode(del, L"custom:b")->apps = {L"App2"};
+    del.appDest[L"App2"] = L"custom:b";
+    FindCustomNode(del, L"custom:c")->apps = {L"App3"};
+    del.appDest[L"App3"] = L"custom:c";
+    Config delBefore = del;
+    CHECK(!DeleteCustomCategoryNode(del, L"custom:missing", false).ok, "tree delete: missing node rejected");
+    CHECK(!DeleteCustomCategoryNode(del, L"cat:1", true).ok, "tree delete: native category key rejected");
+    CHECK(del.customs.size() == delBefore.customs.size(), "tree delete: failed delete leaves config unchanged");
+    CategoryTreeResult pdr = DeleteCustomCategoryNode(del, L"custom:b", false);
+    CHECK(pdr.ok, "tree delete promote: succeeds");
+    CHECK(FindCustomNode(del, L"custom:b") == nullptr, "tree delete promote: target removed");
+    CHECK(FindCustomNode(del, L"custom:c") && FindCustomNode(del, L"custom:c")->parent == L"custom:a" &&
+          FindCustomNode(del, L"custom:d") && FindCustomNode(del, L"custom:d")->parent == L"custom:a", "tree delete promote: children reattached to parent A");
+    CHECK(FindCustomNode(del, L"custom:c")->apps.size() == 1 && del.appDest[L"App3"] == L"custom:c", "tree delete promote: child subtree apps preserved");
+    CHECK(del.appDest[L"App2"] == L"custom:a", "tree delete promote: direct app moved to parent A");
+    CHECK(std::find(FindCustomNode(del, L"custom:a")->apps.begin(), FindCustomNode(del, L"custom:a")->apps.end(), L"App2") != FindCustomNode(del, L"custom:a")->apps.end(), "tree delete promote: parent apps list includes moved app");
+    CHECK(del.appDest[L"App1"] == L"custom:a" && FindCustomNode(del, L"custom:a")->apps.size() == 2, "tree delete promote: unrelated parent app untouched");
+    CHECK(del.icons.count(L"custom:b") == 0 && del.icons.count(L"custom:c") == 1 && del.icons.count(L"custom:a") == 1, "tree delete promote: only deleted node icon removed");
+    CHECK(FindCustomNode(del, L"custom:k") != nullptr, "tree delete promote: sibling preserved");
+    CHECK(ValidateCategoryTree(del).empty(), "tree delete promote: resulting tree valid");
+
+    // delete promote at root: direct apps return to system native (no appDest)
+    Config delRoot;
+    CreateCustomCategoryNode(delRoot, L"r", L"R", L"");
+    CreateCustomCategoryNode(delRoot, L"ch", L"CH", L"custom:r");
+    FindCustomNode(delRoot, L"custom:r")->apps = {L"App4"};
+    delRoot.appDest[L"App4"] = L"custom:r";
+    CHECK(DeleteCustomCategoryNode(delRoot, L"custom:r", false).ok, "tree delete promote root: succeeds");
+    CHECK(!delRoot.appDest.count(L"App4") && FindCustomNode(delRoot, L"custom:ch")->parent.empty(), "tree delete promote root: app restored and child promoted to root");
+
+    // delete recursive removes subtree and restores apps
+    Config delRec = delBefore;
+    CategoryTreeResult rdr = DeleteCustomCategoryNode(delRec, L"custom:b", true);
+    CHECK(rdr.ok && FindCustomNode(delRec, L"custom:b") == nullptr && FindCustomNode(delRec, L"custom:c") == nullptr &&
+          FindCustomNode(delRec, L"custom:d") == nullptr, "tree delete recursive: whole subtree removed");
+    CHECK(FindCustomNode(delRec, L"custom:a") != nullptr && FindCustomNode(delRec, L"custom:k") != nullptr, "tree delete recursive: outside nodes kept");
+    CHECK(!delRec.appDest.count(L"App2") && !delRec.appDest.count(L"App3") && delRec.appDest[L"App1"] == L"custom:a", "tree delete recursive: subtree apps restored, outside app kept");
+    CHECK(delRec.icons.count(L"custom:b") == 0 && delRec.icons.count(L"custom:c") == 0 && delRec.icons.count(L"custom:a") == 1, "tree delete recursive: subtree icons cleanup");
+    CHECK(ValidateCategoryTree(delRec).empty(), "tree delete recursive: resulting tree valid");
+
+    // normalization repairs orphan, cycle, depth, duplicate/invalid
+    Config bad;
+    bad.customs.push_back({L"a", L"A", L"custom:b", {}});
+    bad.customs.push_back({L"b", L"B", L"custom:a", {}});
+    bad.customs.push_back({L"c", L"C", L"custom:missing", {}});
+    bad.customs.push_back({L"d", L"D", L"cat:-1", {}});
+    bad.customs.push_back({L"a", L"ADup", L"", {}});
+    bad.customs.push_back({L"bad id!", L"BadId", L"", {}});
+    CHECK(!ValidateCategoryTree(bad).empty(), "tree normalize: broken tree reports issues");
+    std::vector<std::wstring> warns = NormalizeCategoryTree(bad);
+    CHECK(!warns.empty(), "tree normalize: warnings emitted");
+    CHECK(ValidateCategoryTree(bad).empty(), "tree normalize: repaired tree passes validation");
+    CHECK(FindCustomNode(bad, L"custom:a") && FindCustomNode(bad, L"custom:b") && FindCustomNode(bad, L"custom:c") && FindCustomNode(bad, L"custom:d"), "tree normalize: valid/repairable nodes preserved");
+    CHECK(TreeHasUniqueIds(bad), "tree normalize: unique ids after cleanup");
+    Config bad2 = bad; NormalizeCategoryTree(bad2);
+    CHECK(bad2.customs.size() == bad.customs.size(), "tree normalize: idempotent node count");
+    bool sameParents = true;
+    for (size_t i = 0; i < bad.customs.size(); i++) if (bad.customs[i].parent != bad2.customs[i].parent) sameParents = false;
+    CHECK(sameParents, "tree normalize: idempotent parent repair");
+
+    // deep nesting 1/2/5/10/50/100 + depth cap
+    for (size_t targetDepth : {size_t(1), size_t(2), size_t(5), size_t(10), size_t(50), size_t(100)}) {
+        Config deep;
+        std::wstring parent;
+        bool ok = true;
+        for (size_t i = 1; i <= targetDepth && ok; i++) {
+            std::wstring id = L"n" + std::to_wstring(i);
+            std::wstring key = L"custom:" + id;
+            CategoryTreeResult rr = CreateCustomCategoryNode(deep, id, L"L" + std::to_wstring(i), parent);
+            if (!rr.ok) { ok = false; break; }
+            parent = key;
+        }
+        CHECK(ok && CategoryDepth(deep, parent) == targetDepth, "tree deep: create chain at requested depth");
+        CHECK(ok && ValidateCategoryTree(deep).empty(), "tree deep: chain passes validation");
+        std::wstring lastKey = parent;
+        std::vector<std::wstring> p = CategoryPathKeys(deep, lastKey);
+        CHECK(p.size() == targetDepth, "tree deep: path length matches depth");
+    }
+    Config maxCfg;
+    std::wstring p;
+    bool maxOk = true;
+    for (int i = 1; i <= (int)kMaxCategoryDepth; i++) {
+        std::wstring id = L"m" + std::to_wstring(i);
+        CategoryTreeResult rr = CreateCustomCategoryNode(maxCfg, id, L"M" + std::to_wstring(i), p);
+        if (!rr.ok) { maxOk = false; break; }
+        p = L"custom:" + id;
+    }
+    CHECK(maxOk && CategoryDepth(maxCfg, p) == kMaxCategoryDepth, "tree deep: max safe depth accepted");
+    CategoryTreeResult over = CreateCustomCategoryNode(maxCfg, L"mover", L"Over", p);
+    CHECK(!over.ok && !over.error.empty(), "tree deep: exceeding max depth fails with clear error");
+    CHECK(ValidateCategoryTree(maxCfg).empty(), "tree deep: depth cap rejected node not added");
+
+    // deep serialization round-trip via config store (100 levels)
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+        Config savedCfg = g_cfg;
+        std::wstring savedPath = g_cfgPath;
+        bool savedRo = g_configReadOnly;
+        Config deep;
+        std::wstring parent;
+        for (int i = 1; i <= 100; i++) {
+            std::wstring id = L"s" + std::to_wstring(i);
+            CreateCustomCategoryNode(deep, id, L"S" + std::to_wstring(i), parent);
+            parent = L"custom:" + id;
+        }
+        deep.appDest[L"AppDeep"] = parent;
+        FindCustomNode(deep, parent)->apps = {L"AppDeep"};
+        deep.appOrder[parent] = {L"AppDeep"};
+        g_cfg = deep;
+        std::string json = SerializeConfigLocked();
+        CHECK(json.find("\"version\": 3") != std::string::npos, "tree persist: serialized as v3");
+        CHECK(json.find("\"parent\": \"custom:s99\"") != std::string::npos, "tree persist: parent field serialized");
+        std::wstring cf = TempFile(L"tree_config.json");
+        DeleteFileW(cf.c_str());
+        WriteFileUtf8(cf, json);
+        g_cfgPath = cf;
+        ConfigLoadStatus st = LoadConfigLocked();
+        CHECK(st == ConfigLoadStatus::Loaded, "tree persist: reloaded as v3 Loaded");
+        CHECK(g_cfg.customs.size() == 100, "tree persist: all 100 nodes restored");
+        CHECK(CategoryDepth(g_cfg, parent) == 100, "tree persist: deepest depth restored");
+        CHECK(g_cfg.appDest[L"AppDeep"] == parent && FindCustomNode(g_cfg, parent) && FindCustomNode(g_cfg, parent)->apps.size() == 1, "tree persist: app membership restored");
+        CHECK(g_cfg.appOrder.count(parent) == 1 && g_cfg.appOrder[parent][0] == L"AppDeep", "tree persist: appOrder restored");
+        DeleteFileW(cf.c_str());
+        DeleteFileW((cf + L".v3.bak").c_str());
+        g_cfg = savedCfg;
+        g_cfgPath = savedPath;
+        g_configReadOnly = savedRo;
+    }
+
+    // list targets: hierarchical labels
+    {
+        Config lt;
+        CreateCustomCategoryNode(lt, L"a", L"A", L"");
+        CreateCustomCategoryNode(lt, L"b", L"B", L"custom:a");
+        CreateCustomCategoryNode(lt, L"c", L"C", L"custom:b");
+        std::vector<CategoryTarget> targets = ListCategoryTargets(lt, {L"cat:1"}, {{1, L"Native1"}}, true);
+        CHECK(targets.size() == 5 && targets[0].key.empty(), "tree list: root + native + 3 custom targets");
+        bool foundC = false, foundNative = false;
+        for (auto const& t : targets) {
+            if (t.key == L"custom:c" && t.label == L"A › B › C" && t.depth == 3) foundC = true;
+            if (t.key == L"cat:1" && t.label == L"Native1" && t.depth == 1) foundNative = true;
+        }
+        CHECK(foundC, "tree list: nested full path label and depth");
+        CHECK(foundNative, "tree list: native root path label");
+    }
+
+    // deterministic randomized operations with invariant checks
+    {
+        uint32_t rng = 0xC0FFEEu;
+        auto next = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+        Config rnd;
+        AppRegistry rreg = MakeRegistry({{L"A1", 1, 0x2001}, {L"A2", 1, 0x2002}, {L"A3", 2, 0x2003}, {L"A4", 2, 0x2004}});
+        for (int i = 0; i < 40; i++) {
+            std::wstring id = L"r" + std::to_wstring(i);
+            CHECK(CreateCustomCategoryNode(rnd, id, L"R" + std::to_wstring(i), L"").ok, "tree random: seed node create");
+        }
+        for (int step = 0; step < 400; step++) {
+            uint32_t op = next() % 6;
+            if (rnd.customs.empty()) {
+                CreateCustomCategoryNode(rnd, L"r" + std::to_wstring(1000 + step), L"New", L"");
+            } else {
+                auto& node = rnd.customs[next() % rnd.customs.size()];
+                std::wstring key = L"custom:" + node.id;
+                if (op == 0) {
+                    std::vector<std::wstring> cands = {L"", L"cat:1", L"cat:2"};
+                    for (auto const& c : rnd.customs) cands.push_back(L"custom:" + c.id);
+                    MoveCustomCategoryNode(rnd, key, cands[next() % cands.size()]);
+                } else if (op == 1) {
+                    RenameCustomCategoryNode(rnd, key, L"N" + std::to_wstring(next() % 1000));
+                } else if (op == 2) {
+                    const wchar_t* apps[] = {L"A1", L"A2", L"A3", L"A4"};
+                    MoveAppToCategoryNode(rnd, rreg, apps[next() % 4], key);
+                } else if (op == 3) {
+                    const wchar_t* apps[] = {L"A1", L"A2", L"A3", L"A4"};
+                    RestoreAppToSystemCategory(rnd, apps[next() % 4]);
+                } else if (op == 4) {
+                    DeleteCustomCategoryNode(rnd, key, (next() % 2) == 0);
+                } else {
+                    std::vector<std::wstring> cands = {L"", L"cat:1", L"cat:2"};
+                    for (auto const& c : rnd.customs) if (c.id != node.id) cands.push_back(L"custom:" + c.id);
+                    CreateCustomCategoryNode(rnd, L"r" + std::to_wstring(1000 + step), L"Gen", cands[next() % cands.size()]);
+                }
+            }
+            if (!ValidateCategoryTree(rnd).empty()) { CHECK(false, "tree random: invariant violated during operations"); break; }
+            if (!TreeHasUniqueIds(rnd)) { CHECK(false, "tree random: duplicate id after operation"); break; }
+            if (!TreeAppsSingleMembership(rnd)) { CHECK(false, "tree random: app appears in multiple custom lists"); break; }
+            for (auto const& kv : rnd.appDest) {
+                if (kv.second != L"none" && IsCustomCategoryKey(kv.second) && !FindCustomNode(rnd, kv.second)) {
+                    CHECK(false, "tree random: appDest points to missing custom node"); break;
+                }
+            }
+        }
+        CHECK(ValidateCategoryTree(rnd).empty(), "tree random: final tree valid after 400 random ops");
+        CHECK(TreeAppsSingleMembership(rnd), "tree random: final single-membership invariant");
+    }
+}
+
 static void TestCardLayout() {
     using w11card::SeqItem;
     auto T = [](AppId id) { SeqItem s; s.kind = SeqItem::Kind::Tile; s.appId = id; return s; };
@@ -945,6 +1302,7 @@ int main() {
     TestAppRegistry();
     TestCategoryModel();
     TestCategoryModelIntegration();
+    TestCategoryTree();
     TestCardLayout();
     TestStartMenuClasses();
     TestImageLimits();

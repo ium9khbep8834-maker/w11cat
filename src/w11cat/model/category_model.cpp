@@ -84,7 +84,7 @@ DesiredState BuildDesiredState(Config const& cfg, AppRegistry const& reg,
     }
     for (auto const& c : cfg.customs) out.dirtyKeys.insert(CustomKey(c.id));
 
-    // Native groups: preserve snapshot order; desired apps follow registry order.
+    // Native groups: preserve snapshot order; app order = appOrder override + registry order.
     for (auto const& ng : nativeGroups) {
         GroupPlan p;
         p.key = KeyForCat(ng.catId);
@@ -92,14 +92,26 @@ DesiredState BuildDesiredState(Config const& cfg, AppRegistry const& reg,
         p.existsInNative = true;
         p.isCustom = false;
         p.name = DisplayNameForGroup(cfg, p.key, ng.name);
+        auto addUnique = [&](AppId id) {
+            if (std::find(p.appIds.begin(), p.appIds.end(), id) == p.appIds.end()) p.appIds.push_back(id);
+        };
+        auto oit = cfg.appOrder.find(p.key);
+        if (oit != cfg.appOrder.end()) {
+            for (auto const& nm : oit->second) {
+                for (AppId id : order) {
+                    auto const* e = reg.FindById(id);
+                    if (e && e->name == nm && dest[id] == p.key) addUnique(id);
+                }
+            }
+        }
         for (AppId id : order) {
-            if (dest[id] == p.key) p.appIds.push_back(id);
+            if (dest[id] == p.key) addUnique(id);
         }
         if (!AppListsEqual(ng.appIds, p.appIds)) out.nativeChanges = true;
         out.nativeGroups.push_back(std::move(p));
     }
 
-    // Custom groups: config order; membership order honors cfg.customs[].apps order first.
+    // Custom groups: config order; membership order honors appOrder then cfg.customs[].apps order.
     for (auto const& c : cfg.customs) {
         GroupPlan p;
         p.key = CustomKey(c.id);
@@ -108,6 +120,15 @@ DesiredState BuildDesiredState(Config const& cfg, AppRegistry const& reg,
         auto addUnique = [&](AppId id) {
             if (std::find(p.appIds.begin(), p.appIds.end(), id) == p.appIds.end()) p.appIds.push_back(id);
         };
+        auto oit = cfg.appOrder.find(p.key);
+        if (oit != cfg.appOrder.end()) {
+            for (auto const& nm : oit->second) {
+                for (AppId id : order) {
+                    auto const* e = reg.FindById(id);
+                    if (e && e->name == nm && dest[id] == p.key) addUnique(id);
+                }
+            }
+        }
         for (auto const& nm : c.apps) {
             for (AppId id : order) {
                 auto const* e = reg.FindById(id);
@@ -152,10 +173,11 @@ void ConfigRemoveAppFromCategory(Config& cfg, std::wstring const& app, std::wstr
     }
 }
 
-void ConfigCreateCustom(Config& cfg, std::wstring const& id, std::wstring const& name) {
+void ConfigCreateCustom(Config& cfg, std::wstring const& id, std::wstring const& name, std::wstring const& parent) {
     CustomCategory c;
     c.id = id;
     c.name = name;
+    c.parent = parent;
     cfg.customs.push_back(c);
 }
 

@@ -53,7 +53,7 @@ bool AppListsEqual(std::vector<AppId> const& current, std::vector<AppId> const& 
 // ---- pure config mutations (caller holds g_cfgMu / saves) ----
 void ConfigAddAppToCategory(Config& cfg, AppRegistry const& reg, std::wstring const& app, std::wstring const& targetKey);
 void ConfigRemoveAppFromCategory(Config& cfg, std::wstring const& app, std::wstring const& key);
-void ConfigCreateCustom(Config& cfg, std::wstring const& id, std::wstring const& name);
+void ConfigCreateCustom(Config& cfg, std::wstring const& id, std::wstring const& name, std::wstring const& parent = L"");
 void ConfigDeleteCustom(Config& cfg, std::wstring const& key);
 void ConfigMigrateAppRename(Config& cfg, std::wstring const& oldName, std::wstring const& newName);
 // Removes app references that no longer exist in the live registry.

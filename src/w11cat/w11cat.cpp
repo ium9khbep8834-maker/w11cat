@@ -1163,6 +1163,60 @@ static w11ui::CardSyncSnapshot CollectCardSyncSnapshot(std::wstring const& key) 
     return snap;
 }
 
+// Weak reference used by the card tree cache. Never keeps XAML elements alive;
+// if an element is gone (or does not support IWeakReferenceSource) the cache
+// is treated as a miss and the regular visual-tree lookup runs.
+struct WeakUiRef {
+    winrt::com_ptr<winrt::impl::IWeakReference> ref;
+    bool Set(wf::IInspectable const& obj) {
+        ref = nullptr;
+        if (!obj) return false;
+        try {
+            winrt::com_ptr<winrt::impl::IWeakReferenceSource> src;
+            if (FAILED(winrt::get_unknown(obj)->QueryInterface(
+                    winrt::guid_of<winrt::impl::IWeakReferenceSource>(), src.put_void()))) {
+                return false;
+            }
+            return SUCCEEDED(src->GetWeakReference(ref.put()));
+        } catch (...) {
+            ref = nullptr;
+            return false;
+        }
+    }
+    template <typename T>
+    T Get() const {
+        if (!ref) return nullptr;
+        void* p = nullptr;
+        if (FAILED(ref->Resolve(winrt::guid_of<T>(), &p)) || !p) return nullptr;
+        T out{nullptr};
+        winrt::attach_abi(out, p);
+        return out;
+    }
+};
+
+struct CardTreeCacheEntry {
+    WeakUiRef card;
+    WeakUiRef label;
+    WeakUiRef badge;
+    WeakUiRef rootGrid;
+};
+
+// UI-thread cache of card label/badge/root-grid elements, keyed by category key.
+// Entries hold only weak references; validity is checked every tick against the
+// current CategoryControl identity, element attachment and text/visibility.
+static std::map<std::wstring, CardTreeCacheEntry> g_cardTreeCache;
+
+static bool IsAttachedTo(wux::DependencyObject node, wux::DependencyObject ancestor) {
+    if (!node || !ancestor) return false;
+    void* target = winrt::get_abi(ancestor);
+    wux::DependencyObject cur = node;
+    for (int d = 0; d < 32 && cur; d++) {
+        if (winrt::get_abi(cur) == target) return true;
+        try { cur = wuxm::VisualTreeHelper::GetParent(cur); } catch (...) { return false; }
+    }
+    return false;
+}
+
 static void UpdateCard(wux::DependencyObject cardDo) {
     w11perf::Scope cardScope("updateCard");
     auto fe = cardDo.try_as<wux::FrameworkElement>();
@@ -1202,56 +1256,101 @@ static void UpdateCard(wux::DependencyObject cardDo) {
     if (auto ic = cardDo.try_as<wuxc::ItemsControl>()) {
         try { w11ui::SyncCardItems(ic, key, CollectCardSyncSnapshot); } catch (hresult_error const& e) { Log(L"[card] sync tiles failed 0x%08X", (unsigned)e.code().value); } catch (...) { LogUnknownException(__LINE__); }
     }
-    // 直接子节点 RootGrid
-    wuxc::Grid rootGrid{nullptr};
-    int n = 0;
-    try { n = wuxm::VisualTreeHelper::GetChildrenCount(cardDo); } catch (...) { LogUnknownException(__LINE__); }
-    for (int i = 0; i < n; i++) {
-        wux::DependencyObject ch{nullptr};
-        try { ch = wuxm::VisualTreeHelper::GetChild(cardDo, i); } catch (...) { LogUnknownException(__LINE__); }
-        if (!ch) continue;
-        auto g = ch.try_as<wuxc::Grid>();
-        if (!g) continue;
-        auto gfe = ch.try_as<wux::FrameworkElement>();
-        if (gfe && gfe.Name() == L"RootGrid") { rootGrid = g; break; }
-    }
-    if (!rootGrid) { w11perf::Add("updateCard.skip.noRootGrid", 1); Log(L"[card] key=%ls rootGrid missing", key.c_str()); return; }
-    // 查找标签 TextBlock 与已有徽标
+    bool wantBadge = !iconPath.empty() || !iconGlyph.empty();
     wuxc::TextBlock label{nullptr};
     wux::FrameworkElement badge{nullptr};
-    {
-        w11perf::Scope treeScope("updateCard.tree");
-        std::vector<wux::DependencyObject> stack;
-        int rc = 0;
-        try { rc = wuxm::VisualTreeHelper::GetChildrenCount(rootGrid); } catch (...) { LogUnknownException(__LINE__); }
-        for (int i = 0; i < rc; i++) {
-            try { auto ch = wuxm::VisualTreeHelper::GetChild(rootGrid, i); if (ch) stack.push_back(ch); } catch (...) { LogUnknownException(__LINE__); }
-        }
-        int visited = 0;
-        while (!stack.empty() && visited < 300) {
-            auto node = stack.back();
-            stack.pop_back();
-            visited++;
-            if (auto tb = node.try_as<wuxc::TextBlock>()) {
-                auto tbfe = node.try_as<wux::FrameworkElement>();
-                if (tbfe && tbfe.Name() == L"SeeAllButtonLabelTextblock") label = tb;
-            } else if (auto nodeFe = node.try_as<wux::FrameworkElement>()) {
-                if (nodeFe.Name() == L"W11CatIconBadge") badge = nodeFe;
+    wuxc::Grid rootGrid{nullptr};
+    bool treeResolved = false;
+    auto cacheIt = g_cardTreeCache.find(key);
+    if (cacheIt != g_cardTreeCache.end()) {
+        auto cachedCard = cacheIt->second.card.Get<wux::DependencyObject>();
+        if (cachedCard && winrt::get_abi(cachedCard) == winrt::get_abi(cardDo)) {
+            auto cachedLabel = cacheIt->second.label.Get<wuxc::TextBlock>();
+            auto cachedRoot = cacheIt->second.rootGrid.Get<wuxc::Grid>();
+            auto cachedBadge = cacheIt->second.badge.Get<wux::FrameworkElement>();
+            bool labelOk = cachedLabel && IsAttachedTo(cachedLabel, cardDo);
+            bool rootOk = cachedRoot && IsAttachedTo(cachedRoot, cardDo);
+            bool badgeOk = cachedBadge && IsAttachedTo(cachedBadge, cardDo);
+            if (labelOk && rootOk) {
+                label = cachedLabel;
+                rootGrid = cachedRoot;
+                if (badgeOk) badge = cachedBadge;
+                else cacheIt->second.badge.ref = nullptr;
+                treeResolved = true;
+                w11perf::Add("updateCard.treeCacheHit", 1);
+            } else {
+                w11perf::Add("updateCard.treeCacheInvalid", 1);
+                g_cardTreeCache.erase(cacheIt);
             }
-            int cn = 0;
-            try { cn = wuxm::VisualTreeHelper::GetChildrenCount(node); } catch (...) { LogUnknownException(__LINE__); }
-            for (int i = cn - 1; i >= 0; i--) {
-                try { auto ch = wuxm::VisualTreeHelper::GetChild(node, i); if (ch) stack.push_back(ch); } catch (...) { LogUnknownException(__LINE__); }
-            }
+        } else {
+            w11perf::Add("updateCard.treeCacheInvalid", 1);
+            g_cardTreeCache.erase(cacheIt);
         }
-        w11perf::Add("updateCard.treeVisited", visited);
+    }
+    if (!treeResolved) {
+        // 直接子节点 RootGrid
+        int n = 0;
+        try { n = wuxm::VisualTreeHelper::GetChildrenCount(cardDo); } catch (...) { LogUnknownException(__LINE__); }
+        for (int i = 0; i < n; i++) {
+            wux::DependencyObject ch{nullptr};
+            try { ch = wuxm::VisualTreeHelper::GetChild(cardDo, i); } catch (...) { LogUnknownException(__LINE__); }
+            if (!ch) continue;
+            auto g = ch.try_as<wuxc::Grid>();
+            if (!g) continue;
+            auto gfe = ch.try_as<wux::FrameworkElement>();
+            if (gfe && gfe.Name() == L"RootGrid") { rootGrid = g; break; }
+        }
+        if (!rootGrid) { w11perf::Add("updateCard.skip.noRootGrid", 1); Log(L"[card] key=%ls rootGrid missing", key.c_str()); return; }
+        // 查找标签 TextBlock 与已有徽标
+        {
+            w11perf::Scope treeScope("updateCard.tree");
+            w11perf::Add("updateCard.treeCacheMiss", 1);
+            std::vector<wux::DependencyObject> stack;
+            int rc = 0;
+            try { rc = wuxm::VisualTreeHelper::GetChildrenCount(rootGrid); } catch (...) { LogUnknownException(__LINE__); }
+            for (int i = 0; i < rc; i++) {
+                try { auto ch = wuxm::VisualTreeHelper::GetChild(rootGrid, i); if (ch) stack.push_back(ch); } catch (...) { LogUnknownException(__LINE__); }
+            }
+            int visited = 0;
+            while (!stack.empty() && visited < 300) {
+                auto node = stack.back();
+                stack.pop_back();
+                visited++;
+                if (auto tb = node.try_as<wuxc::TextBlock>()) {
+                    auto tbfe = node.try_as<wux::FrameworkElement>();
+                    if (tbfe && tbfe.Name() == L"SeeAllButtonLabelTextblock") label = tb;
+                } else if (auto nodeFe = node.try_as<wux::FrameworkElement>()) {
+                    if (nodeFe.Name() == L"W11CatIconBadge") badge = nodeFe;
+                }
+                int cn = 0;
+                try { cn = wuxm::VisualTreeHelper::GetChildrenCount(node); } catch (...) { LogUnknownException(__LINE__); }
+                for (int i = cn - 1; i >= 0; i--) {
+                    try { auto ch = wuxm::VisualTreeHelper::GetChild(node, i); if (ch) stack.push_back(ch); } catch (...) { LogUnknownException(__LINE__); }
+                }
+            }
+            w11perf::Add("updateCard.treeVisited", visited);
+        }
+        if (label) {
+            CardTreeCacheEntry entry;
+            bool ok = entry.card.Set(cardDo) && entry.rootGrid.Set(rootGrid) && entry.label.Set(label);
+            if (ok) {
+                if (badge) entry.badge.Set(badge);
+                g_cardTreeCache[key] = std::move(entry);
+            } else {
+                w11perf::Add("updateCard.treeCacheUnsupported", 1);
+                g_cardTreeCache.erase(key);
+            }
+        } else {
+            g_cardTreeCache.erase(key);
+        }
     }
     if (label && !wantName.empty()) {
         try { if (label.Text() != wantName) label.Text(wantName); } catch (...) { LogUnknownException(__LINE__); }
     }
-    bool wantBadge = !iconPath.empty() || !iconGlyph.empty();
     if (!wantBadge) {
-        if (badge) { try { badge.Visibility(wux::Visibility::Collapsed); } catch (...) { LogUnknownException(__LINE__); } }
+        if (badge) {
+            try { if (badge.Visibility() != wux::Visibility::Collapsed) badge.Visibility(wux::Visibility::Collapsed); } catch (...) { LogUnknownException(__LINE__); }
+        }
         return;
     }
     if (!badge) {
@@ -1269,9 +1368,15 @@ static void UpdateCard(wux::DependencyObject cardDo) {
         try { wuxc::Canvas::SetZIndex(b, 100); } catch (...) { LogUnknownException(__LINE__); }
         try { rootGrid.Children().Append(b); Log(L"[card] badge appended key=%ls", key.c_str()); } catch (hresult_error const& e) { Log(L"[card] badge append failed 0x%08X", (unsigned)e.code().value); } catch (...) { Log(L"[card] badge append failed (unknown)"); }
         badge = b;
+        auto itC = g_cardTreeCache.find(key);
+        if (itC != g_cardTreeCache.end()) {
+            auto cachedCard = itC->second.card.Get<wux::DependencyObject>();
+            if (cachedCard && winrt::get_abi(cachedCard) == winrt::get_abi(cardDo)) itC->second.badge.Set(b);
+        }
     }
     bool ok = UpdateBadge(badge, iconPath, iconGlyph);
-    try { badge.Visibility(ok ? wux::Visibility::Visible : wux::Visibility::Collapsed); } catch (...) { LogUnknownException(__LINE__); }
+    wux::Visibility wantVis = ok ? wux::Visibility::Visible : wux::Visibility::Collapsed;
+    try { if (badge.Visibility() != wantVis) badge.Visibility(wantVis); } catch (...) { LogUnknownException(__LINE__); }
 }
 
 static void VisualPass() {
@@ -2422,6 +2527,8 @@ static void __cdecl ApplyTpl_Hook(void* self, void* a2, void* a3) {
                 g_ccImplByKey[k] = self;
                 Log(L"[card] impl mapped key=%ls impl=%p (apply)", k.c_str(), self);
             }
+            // Template reapplied: drop cached label/badge elements for this card.
+            g_cardTreeCache.erase(k);
         }
     } catch (...) { extraScope.fail(); LogUnknownException(__LINE__); }
 }
@@ -2900,6 +3007,7 @@ static void ResetRuntimeStateForInit() {
     g_nativeNames.clear();
     g_appRegistry.Clear();
     g_appVms.clear();
+    g_cardTreeCache.clear();
     w11ui::ResetCardSyncState();
     g_activeMenu = nullptr;
     g_pendingDialogOp = nullptr;

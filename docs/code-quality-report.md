@@ -253,3 +253,10 @@ watcher（`w11cat-watch.exe`）：`watch/w11cat_watch.cpp` + `sha256.h`、`injec
 - 资源基线：启动后隐藏 Private 88.0MB / WS 117.9MB / Handles 1198 / Threads 88 / GDI 1；可见稳态 86.7MB / 117.6MB / 988 / 28 / 1；使用右键菜单后 95.2MB / 129.8MB / 1034 / 24 / 44，关闭菜单 15s 后保持约 95.0MB / 129.5MB / 1031 / 23 / 44（待长时浸泡判定有界缓存或泄漏）。
 - 审查发现的主要稳定性风险：堆叠读取失败后继续部分结果（R1）、顶层 ItemsSource 清空重建异常不安全（R2）、堆叠 try_as 失败误判无堆叠（R3）、stack 缓存生命周期（R4）、重复初始化窗口事件 token 未撤销（R5）、Reset 跨线程清理 XAML 对象（R6）、GDI/内存未回落（R11）等，详见 [docs/audit-stage5.md](audit-stage5.md)；5.1 优先优化实测最大的 `UpdateCard` 视觉树扫描（P1），5.2 处理 R1~R3 等异常恢复与生命周期问题。
 - 阶段 5.0 诊断与基线提交见阶段 5 最终提交清单（最终报告中填写 SHA）；`dist/`/`release/` 未更新、未伪造发布哈希。
+
+### 6.2 阶段 5.1：首项性能优化（卡片视觉树弱引用缓存）
+
+- 选择 5.0 实测最大热点 `updateCard.tree`（275.93ms/min，79,120 节点/min）；新增 `WeakUiRef` + `CardTreeCacheEntry`（card/label/badge/rootGrid 弱引用，无强引用泄漏），按分类 key 缓存；每 tick 校验 card ABI 与元素挂载关系（`GetParent` 链），`ApplyTpl_Hook` 按 key 失效、`ResetRuntimeStateForInit` 清空；仅在字体/可见性变化时写 UI。
+- 可见稳态 60s 前后对比：`tick.total` 850.58→560.91ms（-34.0%，avg 3698→2428µs，P99 4519→3046µs），`visual.total` 786.28→499.32ms（-36.5%），`updateCard` avg 242.46→70.60µs（-70.9%），`updateCard.tree` 275.93→0ms（缓存命中 1617/1617，节点访问 79,120→0）；稳态仍无写入（`card.changed=0`、`itemsWrite=0`、`group.set=0`）。
+- 实机：卡片 4 槽/嵌套/overflow 显示一致；重命名 `ai`→`2ai` 在 100% 缓存命中下正确更新标签；宿主重建窗口出现 6 次 miss/invalid 后缓存自动重建，画面正常。
+- 构建：DLL 962560 字节 `4ba1b2e88e980dfbfc9067afa734260d0a7697422ad16fd8e22460bbfd2110c1`；watcher 439808 字节 `b88e0482c465a22ba35619ee425d2ea5401e168cb9defb590d262625670b4b7e`；测试 378/43/4/6/407/lifecycle PASS / `ALL_TESTS_PASSED`。细节见 [docs/audit-stage5.md](audit-stage5.md) 第二节。

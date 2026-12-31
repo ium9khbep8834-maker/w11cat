@@ -220,3 +220,59 @@
 - 构建（诊断基线）：DLL 955392 字节，SHA-256 `26fe1a56d0dc0595d5bcf67deb3537a279760f559ad6e643af5e557c4f31bf24`；watcher 439808 字节（随内嵌哈希重建）；
 - `verify_release.ps1` 仍按阶段边界不更新 `dist/`，保留 1 项预期失败（不伪造）。
 - 本子阶段提交：`（阶段 5 最终提交清单统一填写实际 SHA）`。
+
+## 二、阶段 5.1：首项性能优化（卡片标签/徽标视觉树缓存）
+
+### 2.1 选择依据与优化设计
+
+依据 5.0 实测，P1 `updateCard.tree` 为最大可安全优化的热点：可见稳态 60s 中 275.93ms/min，占 `updateCard` 的 70.7%、`visual.total` 的 35.1%，每张卡片每次刷新扫描约 49.1 个视觉树节点，即使标签/徽标未变化也重复全量扫描。
+
+优化实现（`src/w11cat/w11cat.cpp`，不改变布局、同步逻辑、Hook/ABI 与调度）：
+
+- 新增 `WeakUiRef`：使用 `IWeakReferenceSource`/`IWeakReference` 的弱引用（先 `QueryInterface` 判空，不支持时自动退化为原扫描路径），**不持有任何 XAML 元素强引用**。
+- 新增 `CardTreeCacheEntry`（`card`/`label`/`badge`/`rootGrid` 弱引用），按分类 key 缓存；`ResetRuntimeStateForInit` 清空；`ApplyTpl_Hook` 在模板重新应用时按 key 失效；宿主重建/卡片实例变化时由身份检查自动失效。
+- 每次 `UpdateCard` 命中缓存前验证：
+  1. 弱引用解析出的 card 与当前 `CategoryControl` 对象 ABI 相同；
+  2. label/rootGrid/badge 仍通过 `VisualTreeHelper::GetParent` 挂在当前 card 下（防止元素被模板替换/脱挂后更新到旧对象）。
+- 缓存命中后跳过 RootGrid 查找 + 49 节点 DFS；仍每 tick 读取 `label.Text()` 与 `badge.Visibility()`，仅在值不同时写 UI（顺便消除图标移除后反复写 Collapsed 的无意义写操作）。
+- 缓存未命中时走原查找路径，并只在找到 label 时写入缓存；弱引用不可用时记录 `updateCard.treeCacheUnsupported` 并保持原逻辑。
+
+### 2.2 优化前后对比（同一配置、同一诊断方法、可见稳态 60s）
+
+| 指标 | 优化前（基线） | 优化后 | 变化 |
+|---|---:|---:|---:|
+| `tick.total` 总耗时 / avg / P95 / P99 / max | 850.58ms / 3698.17µs / 4326µs / 4519µs / 4950µs | 560.91ms / 2428.19µs / 2853µs / 3046µs / 4398µs | 总耗时 **-34.0%**；avg **-34.3%**；P95 **-34.0%**；P99 **-32.6%** |
+| `visual.total` 总耗时 / avg / P95 / P99 / max | 786.28ms / 3418.59µs / 4033µs / 4244µs / 4336µs | 499.32ms / 2161.56µs / 2433µs / 2780µs / 4120µs | 总耗时 **-36.5%**；avg **-36.8%** |
+| `updateCard` 次数 / 总耗时 / avg / P95 / P99 / max | 1610 / 390.36ms / 242.46µs / 336µs / 428µs / 567µs | 1617 / 114.17ms / 70.60µs / 120µs / 146µs / 277µs | 单次 avg **-70.9%**；总耗时 **-70.8%** |
+| `updateCard.tree` 次数 / 总耗时 | 1610 / 275.93ms | 0 / 0ms | **消除（-100%）** |
+| `updateCard.treeVisited` 节点数 | 79,120 | 0 | **-100%** |
+| 缓存命中 / 未命中 / 失效 | - | 1617 / 0 / 0（稳态窗口） | 100% 命中；宿主重建窗口实测出现 6 次 miss/invalid 后自动重建缓存且卡片正确 |
+| `ui.send` 总耗时 / P95 / P99 / max | 903.60ms / 4587µs / 4796µs / 5115µs | 612.78ms / 3125µs / 3300µs / 4614µs | 总耗时 **-32.2%**；P99 **-31.2%** |
+| `card.snapshot` / `card.sync` / `desired.card` | 59.92 / 25.36 / 47.20ms | 60.24 / 24.66 / 46.86ms | 基本不变（后续 P3 候选） |
+| `apply.total`（57→58 次） | 19.85ms | 21.43ms | 噪声范围（avg 348→369µs） |
+| `winrt.class_obj` 次数 | 97,716（55.87ms） | 98,192（56.65ms） | 未变化（主要来自 VisualPass 全树遍历，属 P2 候选） |
+| 稳态 UI 无意义写入 | `card.changed=0`、`topChanged=0`、`stackChanged=0`、`itemsWrite=0`、`group.set=0` | 同样全为 0 | 保持 |
+
+稳态调用分布（优化后 60s）：`updateCard` 1617 次、`card.snapshot` 1617 次、`desired.card` 1155 次、`card.sync` 1155 次（全部 `card.unchanged=1155`）、`visual.visited` 82,929、`apply.total` 58 次、`apply.enum` 58 次、`card.changed` 0、`exceptions.unknown` 0、所有 fail 0。
+
+资源（同一优化后宿主可见稳态）：Private 90.2MB / WS 123.6MB / Handles 1034 / Threads 32 / GDI 12 / USER 38（此前经历一次菜单关闭重开，宿主资源在 86~95MB 间波动；弱引用缓存不保留 UI 强引用，未见可归因于缓存的资源增长）。
+
+### 2.3 实机冒烟与功能回归
+
+- Windows 11 26300 / StartMenu.dll 2610.22004.400.0：打开类别视图，`开发人员工具`/`其他`/`娱乐`/`ai` 卡片 4 槽紧凑、嵌套 Suite/文件夹与 overflow stack 显示与阶段 4 一致（`build/s5-opt-visible.png`，未提交）。
+- **重命名路径验证缓存正确性**：点击 `ai` 标签打开重命名对话框（`[label] tap ...`），输入 `2` 后保存为 `2ai`；`[cfg] Rename ... -> '2ai'`，卡片标签实时更新为 `2ai`，布局与堆叠不变；该 6.9s 窗口 `updateCard` 189 次全部 `treeCacheHit=189`、`treeCacheMiss=0`、`treeCacheInvalid=0`，证明缓存命中时仍逐 tick 更新变化的标签文本。
+- 菜单关闭后宿主重建/卡片重算路径：此前同一构建的 60s 观察窗口内出现 `treeCacheInvalid=6`、`treeCacheMiss=6`、`treeCacheHit=1247`，缓存自动失效/重建，`[card] sync` 日志与最终画面卡片正常（未出现旧元素更新到已脱离节点的问题）。
+- 本阶段未改 Hook/RVA/ABI/MinHook、watcher、安装事务、配置 schema；未更新 `dist/` / `release/`。
+
+### 2.4 改动文件、构建与测试
+
+- 修改：`src/w11cat/w11cat.cpp`（`WeakUiRef`/`CardTreeCacheEntry`/`g_cardTreeCache`、`UpdateCard` 缓存路径与可见性去重写入、`ApplyTpl_Hook` 失效、`ResetRuntimeStateForInit` 清理）、`src/w11cat/watch/expected_dll_hash.h`（构建自动更新）、文档；
+- 构建：DLL 962560 字节，SHA-256 `4ba1b2e88e980dfbfc9067afa734260d0a7697422ad16fd8e22460bbfd2110c1`；watcher 439808 字节，SHA-256 `b88e0482c465a22ba35619ee425d2ea5401e168cb9defb590d262625670b4b7e`（内嵌哈希一致）；
+- 完整测试：`UNIT_TESTS pass=378 fail=0`、`SECURITY_TESTS pass=43 fail=0`、`WATCHER_TESTS pass=4 fail=0`、`BOOTSTRAP_TESTS pass=6 fail=0`、`INSTALL_TESTS pass=407 fail=0`、`LIFECYCLE_TEST PASS cycles=3 immediate=1`、`ALL_TESTS_PASSED`；本优化为 UI/WinRT 缓存路径，无离线纯逻辑新增，故未新增单测（沿用阶段 5.0 的 378 项回归基线）；
+- 本子阶段提交：`（阶段 5 最终提交清单统一填写实际 SHA）`。
+
+### 2.5 未覆盖 / 已知限制（5.1）
+
+- 本次优化不处理 P2 VisualPass 全树遍历与 P3 重复 `BuildDesiredState`/卡片同步，后者保留为后续候选。
+- 图标路径（自定义图片/符号徽标）未在本轮实机配置中回归；缓存对 badge 采用同一弱引用+挂载校验与 `ApplyTpl` 失效逻辑，但移除/更换图标后的显示仍由阶段 5.3 功能回归覆盖。
+- `updateCard.tree` 在稳态为 0 是指缓存未失效；宿主重建瞬间仍会 miss 并执行原扫描路径（实测约 227µs/次，最多 6 次）。

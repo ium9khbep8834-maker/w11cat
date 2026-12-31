@@ -244,6 +244,7 @@ static CtxFn g_applyTplOrig = nullptr;
 // CategoryControl::OnCategoryOpened(void* self)（RVA 0x11DC6C）：原生展开分类（触发 CategoryOpened 事件）
 using OnCategoryOpenedFn = void(__cdecl*)(void* self);
 static OnCategoryOpenedFn g_onCategoryOpened = nullptr;
+static OnCategoryOpenedFn g_onCategoryOpenedOrig = nullptr;   // MinHook trampoline（原生实现）
 
 static bool SigCheck(DWORD rva, BYTE const* sig, size_t len) {
     if (!g_base || !sig || len == 0) return false;
@@ -2307,6 +2308,35 @@ static bool CanExpandCategory(std::wstring const& key) {
     return false;
 }
 static void PanelLayerRequestRefresh();
+// 统一的导航启动入口：菜单「打开分类」与所有原生展开入口（卡片「更多」FolderPlate、键盘 SeeAllButtonClicked 等）
+// 最终都走这里，进入同一套 PanelNav 状态（不另建第二套导航状态）。
+static void NavStartForOpen(std::wstring const& key, wchar_t const* src) {
+    if (key.empty()) { Log(L"[nav] start skipped (%ls): empty key", src); return; }
+    bool ok = false, same = false;
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+        if (g_nav.active && g_nav.rootKey == key && g_nav.stack.size() == 1) same = true;
+        else ok = PanelNavStart(g_nav, g_cfg, key);
+    }
+    if (ok) Log(L"[nav] start root=%ls depth=1 (%ls)", key.c_str(), src);
+    else if (!same) Log(L"[nav] start rejected (%ls) key=%ls", src, key.c_str());
+    PanelLayerRequestRefresh();
+}
+// CategoryControl::OnCategoryOpened（RVA 0x11DC6C）Hook：
+// 原生展开分类的所有入口最终都调用它（菜单路径由 ExpandCategoryByKey 直接走 trampoline，不经过本 Hook，
+// 由 NavStartForOpen(key, L"menu") 启动导航；其它原生入口经本 Hook 启动）。原函数先执行，行为不变。
+static void __cdecl OnCategoryOpened_Hook(void* self) {
+    HookCallScope scope;
+    if (!scope.running || !g_onCategoryOpenedOrig) {
+        if (g_onCategoryOpenedOrig) g_onCategoryOpenedOrig(self);
+        return;
+    }
+    w11perf::Add("hook.onCategoryOpened.calls", 1);
+    g_onCategoryOpenedOrig(self);
+    std::wstring key = KeyFromCategoryImpl(self);
+    if (!key.empty()) NavStartForOpen(key, L"native");
+    else Log(L"[nav] native-open key unresolved impl=%p", self);
+}
 static void ExpandCategoryByKey(std::wstring const& key) {
     if (!g_onCategoryOpened) { Log(L"[expand] OnCategoryOpened unavailable, key=%ls", key.c_str()); return; }
     void* impl = nullptr;
@@ -2326,12 +2356,7 @@ static void ExpandCategoryByKey(std::wstring const& key) {
     }
     Log(L"[expand] OnCategoryOpened key=%ls impl=%p", key.c_str(), impl);
     try { g_onCategoryOpened(impl); } catch (hresult_error const& e) { Log(L"[expand] hresult 0x%08X", (unsigned)e.code().value); return; } catch (...) { LogUnknownException(__LINE__); return; }
-    {
-        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
-        if (PanelNavStart(g_nav, g_cfg, key)) Log(L"[nav] start root=%ls depth=1", key.c_str());
-        else Log(L"[nav] start rejected: unknown category key=%ls", key.c_str());
-    }
-    PanelLayerRequestRefresh();
+    NavStartForOpen(key, L"menu");
 }
 
 // 向菜单集合追加「分类管理」相关项（本 DLL 自己的菜单与原生菜单追加的二级菜单共用）
@@ -3753,6 +3778,10 @@ static void InstallHooks() {
     tryHook(RVA_CREATE_MENU_FLYOUT, SIG_CREATE_MENU_FLYOUT, (LPVOID)&CreateMenuFlyout_Hook, (LPVOID*)&g_createMenuFlyoutOrig, "CreateMenuFlyout");
     tryHook(RVA_SEEALL_TAPPED, SIG_SEEALL_TAPPED, (LPVOID)&SeeAllTapped_Hook, (LPVOID*)&g_seeAllTappedOrig, "CategoryControl::SeeAllButtonTapped");
     tryHook(RVA_CC_ON_APPLY_TEMPLATE, SIG_CC_ON_APPLY_TEMPLATE, (LPVOID)&ApplyTpl_Hook, (LPVOID*)&g_applyTplOrig, "CategoryControl::OnApplyTemplate");
+    // 原生展开入口统一接入 PanelNav：所有入口（卡片「更多」FolderPlate → OnAppsListItemClick、键盘 SeeAllButtonClicked、
+    // 右键菜单「打开分类」）最终都调用 CategoryControl::OnCategoryOpened；此处仅做观测并启动导航，原函数先照常执行。
+    tryHook(RVA_ON_CATEGORY_OPENED, SIG_ON_CATEGORY_OPENED, (LPVOID)&OnCategoryOpened_Hook, (LPVOID*)&g_onCategoryOpenedOrig, "CategoryControl::OnCategoryOpened");
+    if (g_onCategoryOpenedOrig) g_onCategoryOpened = g_onCategoryOpenedOrig;   // 菜单路径直接用原生实现，避免重复进 Hook
     // 关键：让 ApplyPass 走 trampoline，并在每次读取分组时补齐改动
     if (SigCheck(RVA_CATEGORIZED_GROUPS, SIG_CATEGORIZED_GROUPS, 8)) {
         int c = (int)MH_CreateHook(g_base + RVA_CATEGORIZED_GROUPS, (LPVOID)&CatGroups_Hook, (LPVOID*)&g_getCatGroupsOrig);
@@ -3825,6 +3854,7 @@ static void ResetRuntimeStateForInit() {
     g_seeAllTappedOrig = nullptr;
     g_applyTplOrig = nullptr;
     g_onCategoryOpened = nullptr;
+    g_onCategoryOpenedOrig = nullptr;
     g_createMenuFlyoutOrig = nullptr;
 }
 

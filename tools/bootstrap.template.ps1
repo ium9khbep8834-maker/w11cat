@@ -34,30 +34,88 @@ function Get-Sha256Hex {
 }
 
 function Download-File {
-    param([string]$Url, [string]$Dest, [int]$MaxTimeSec)
+    param([string]$Url, [string]$Dest, [int]$MaxTimeSec, [int64]$MaxBytes)
     if (Test-Path -LiteralPath $Dest) { Remove-Item -LiteralPath $Dest -Force -ErrorAction SilentlyContinue }
-    $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
-    if (-not (Test-Path -LiteralPath $curl -PathType Leaf)) { $curl = 'curl.exe' }
-    $extraArgs = @()
-    if ($Url.StartsWith('https://api.github.com/')) {
-        $sep = '?'
-        if ($Url.Contains('?')) { $sep = '&' }
-        $Url = $Url + $sep + 'ref=v' + $ScriptVersion
-        $extraArgs = @('-H', 'Accept: application/vnd.github.raw', '-H', 'User-Agent: w11cat-installer')
-    }
-    $curlArgs = @('-fsSL', '--proto', '=https,file', '--proto-redir', '=https',
-        '--connect-timeout', '10', '--max-time', [string]$MaxTimeSec) + $extraArgs + @('-o', $Dest, $Url)
+    $script:LastDownloadError = ''
     try {
-        $old = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        $null = & $curl @curlArgs 2>&1
-        $code = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $old
+        if ($MaxBytes -le 0) { $script:LastDownloadError = 'invalid size limit'; return $false }
+        if ($Url.StartsWith('file:///')) {
+            $uri = New-Object System.Uri($Url)
+            $local = $uri.LocalPath
+            if (-not (Test-Path -LiteralPath $local -PathType Leaf)) { $script:LastDownloadError = 'local file not found'; return $false }
+            $info = Get-Item -LiteralPath $local
+            if ($info.Length -gt $MaxBytes) { $script:LastDownloadError = ('文件大小超过限制（' + $MaxBytes + ' 字节）'); return $false }
+            $in = [System.IO.File]::OpenRead($local)
+            $out = $null
+            try {
+                $out = [System.IO.File]::Open($Dest, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+                $buf = New-Object byte[] 65536
+                [int64]$total = 0
+                while (($n = $in.Read($buf, 0, $buf.Length)) -gt 0) {
+                    $total += $n
+                    if ($total -gt $MaxBytes) { throw ('文件大小超过限制（' + $MaxBytes + ' 字节）') }
+                    $out.Write($buf, 0, $n)
+                }
+            } finally {
+                if ($out) { $out.Dispose() }
+                $in.Dispose()
+            }
+            return $true
+        }
+        if (-not $Url.StartsWith('https://')) { $script:LastDownloadError = 'unsupported URL scheme'; return $false }
+        $extraHeaders = @()
+        if ($Url.StartsWith('https://api.github.com/')) {
+            $sep = '?'
+            if ($Url.Contains('?')) { $sep = '&' }
+            $Url = $Url + $sep + 'ref=v' + $ScriptVersion
+            $extraHeaders = @('Accept', 'application/vnd.github.raw')
+        }
+        $req = [System.Net.HttpWebRequest]::Create($Url)
+        $req.Method = 'GET'
+        $req.Timeout = $MaxTimeSec * 1000
+        $req.ReadWriteTimeout = $MaxTimeSec * 1000
+        $req.AllowAutoRedirect = $true
+        $req.MaximumAutomaticRedirections = 3
+        $req.UserAgent = 'w11cat-installer'
+        if ($extraHeaders.Count -ge 2) { $req.Accept = $extraHeaders[1] }
+        $resp = $null
+        try {
+            $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+        } catch [System.Net.WebException] {
+            $r = $_.Exception.Response
+            if ($r) { try { $r.Close() } catch {} }
+            $script:LastDownloadError = $_.Exception.Message
+            return $false
+        }
+        try {
+            if ($resp.ResponseUri.Scheme -ne 'https') { $script:LastDownloadError = 'redirect downgraded away from https'; return $false }
+            $cl = $resp.ContentLength
+            if ($cl -ge 0 -and $cl -gt $MaxBytes) { $script:LastDownloadError = ('文件大小超过限制（' + $MaxBytes + ' 字节）'); return $false }
+            $stream = $resp.GetResponseStream()
+            $out = $null
+            try {
+                $out = [System.IO.File]::Open($Dest, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+                $buf = New-Object byte[] 65536
+                [int64]$total = 0
+                while (($n = $stream.Read($buf, 0, $buf.Length)) -gt 0) {
+                    $total += $n
+                    if ($total -gt $MaxBytes) { throw ('文件大小超过限制（' + $MaxBytes + ' 字节）') }
+                    $out.Write($buf, 0, $n)
+                }
+                if ($cl -ge 0 -and $total -ne $cl) { throw '下载不完整（连接提前中断）' }
+            } finally {
+                if ($out) { $out.Dispose() }
+                $stream.Dispose()
+            }
+            return $true
+        } finally {
+            $resp.Close()
+        }
+    } catch {
+        $script:LastDownloadError = $_.Exception.Message
+        if (Test-Path -LiteralPath $Dest) { Remove-Item -LiteralPath $Dest -Force -ErrorAction SilentlyContinue }
+        return $false
     }
-    if ($code -ne 0) { return $false }
-    if (-not (Test-Path -LiteralPath $Dest -PathType Leaf)) { return $false }
-    return $true
 }
 
 function ConvertFrom-PublicKeyXml {
@@ -206,8 +264,8 @@ try {
                 else { Write-Info ('重试下载源 ' + ($si + 1) + '/' + $Sources.Count + '：' + $src) }
                 $mPath = Join-Path $sdir 'release-manifest.json'
                 $sigPath = Join-Path $sdir 'release-manifest.sig'
-                if (-not (Download-File -Url ($src + '/release-manifest.json') -Dest $mPath -MaxTimeSec 45)) { throw '无法下载 release-manifest.json' }
-                if (-not (Download-File -Url ($src + '/release-manifest.sig') -Dest $sigPath -MaxTimeSec 30)) { throw '无法下载 release-manifest.sig' }
+                if (-not (Download-File -Url ($src + '/release-manifest.json') -Dest $mPath -MaxTimeSec 45 -MaxBytes 65536)) { throw ('无法下载 release-manifest.json：' + $script:LastDownloadError) }
+                if (-not (Download-File -Url ($src + '/release-manifest.sig') -Dest $sigPath -MaxTimeSec 30 -MaxBytes 4096)) { throw ('无法下载 release-manifest.sig：' + $script:LastDownloadError) }
                 $mBytes = [System.IO.File]::ReadAllBytes($mPath)
                 $sigText = [System.IO.File]::ReadAllText($sigPath, [System.Text.Encoding]::ASCII).Trim()
                 if (-not (Test-RsaSignature -PublicKeyXml $pubXml -Bytes $mBytes -SignatureBase64 $sigText)) {
@@ -218,7 +276,8 @@ try {
                 if ($probs.Count -gt 0) { throw ('发布清单字段校验失败：' + ($probs -join '; ')) }
                 $zipName = [string]$m.artifacts.zip.name
                 $zPath = Join-Path $sdir $zipName
-                if (-not (Download-File -Url ($src + '/' + $zipName) -Dest $zPath -MaxTimeSec 300)) { throw ('无法下载 ' + $zipName) }
+                $zipExpectedSize = [int64]$m.artifacts.zip.size
+                if (-not (Download-File -Url ($src + '/' + $zipName) -Dest $zPath -MaxTimeSec 300 -MaxBytes $zipExpectedSize)) { throw ('无法下载 ' + $zipName + '：' + $script:LastDownloadError) }
                 $zSize = (Get-Item -LiteralPath $zPath).Length
                 if ($zSize -ne [int64]$m.artifacts.zip.size) {
                     throw ('安装包大小不匹配：期望 ' + [string]$m.artifacts.zip.size + '，实际 ' + $zSize)

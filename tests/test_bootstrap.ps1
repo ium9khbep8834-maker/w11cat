@@ -369,6 +369,48 @@ try {
     Check ($t.Result.ExitCode -eq 7) 'installer failure: exit code propagated'
     Check ($t.Result.Leftover -eq 0) 'installer failure: temp cleaned up'
 
+    # 25 oversized manifest (>64KB cap) rejected before parsing
+    $base25 = Join-Path $scn 'oversize-manifest'
+    New-Item -ItemType Directory -Force -Path $base25 | Out-Null
+    $marker25 = Join-Path $base25 'installer-ran.txt'
+    $src25 = Join-Path $base25 'source'
+    $null = New-MockRelease -Dir $src25 -Version $ver -SourceCommit $commit -MarkerPath $marker25 -SignPrivXml $k1.Private
+    [IO.File]::WriteAllText((Join-Path $src25 'release-manifest.json'), ('{' + (' ' * 70000) + '}'), (New-Object Text.UTF8Encoding($false)))
+    $r25 = Invoke-Boot -BootPath (Get-Boot -Sources @((Dir-Url $src25))) -RunDir (Join-Path $base25 'run')
+    Check ($r25.ExitCode -ne 0 -and -not (Test-Path -LiteralPath $marker25)) 'oversized manifest: rejected before install'
+    Check ($r25.Output -match '无法下载 release-manifest\.json') 'oversized manifest: size cap reported'
+    Check ($r25.Leftover -eq 0) 'oversized manifest: temp cleaned up'
+
+    # 26 oversized signature (>4KB cap) rejected
+    $base26 = Join-Path $scn 'oversize-sig'
+    New-Item -ItemType Directory -Force -Path $base26 | Out-Null
+    $marker26 = Join-Path $base26 'installer-ran.txt'
+    $src26 = Join-Path $base26 'source'
+    $null = New-MockRelease -Dir $src26 -Version $ver -SourceCommit $commit -MarkerPath $marker26 -SignPrivXml $k1.Private
+    [IO.File]::WriteAllText((Join-Path $src26 'release-manifest.sig'), ('A' * 5000), (New-Object Text.UTF8Encoding($false)))
+    $r26 = Invoke-Boot -BootPath (Get-Boot -Sources @((Dir-Url $src26))) -RunDir (Join-Path $base26 'run')
+    Check ($r26.ExitCode -ne 0 -and -not (Test-Path -LiteralPath $marker26)) 'oversized signature: rejected before install'
+    Check ($r26.Output -match '无法下载 release-manifest\.sig') 'oversized signature: size cap reported'
+
+    # 27 ZIP larger than the signed expected size is capped during download
+    $base27 = Join-Path $scn 'zip-over-cap'
+    New-Item -ItemType Directory -Force -Path $base27 | Out-Null
+    $marker27 = Join-Path $base27 'installer-ran.txt'
+    $src27 = Join-Path $base27 'source'
+    $rel27 = New-MockRelease -Dir $src27 -Version $ver -SourceCommit $commit -MarkerPath $marker27 -SignPrivXml $k1.Private
+    $m27Path = Join-Path $src27 'release-manifest.json'
+    $m27Text = [IO.File]::ReadAllText($m27Path, [Text.Encoding]::UTF8)
+    $m27 = $m27Text | ConvertFrom-Json
+    $actual27 = (Get-Item -LiteralPath $rel27.ZipPath).Length
+    $m27.artifacts.zip.size = [int64]($actual27 - 16)
+    $m27Bytes = [Text.Encoding]::UTF8.GetBytes((($m27 | ConvertTo-Json -Depth 8) + "`n"))
+    [IO.File]::WriteAllBytes($m27Path, $m27Bytes)
+    [IO.File]::WriteAllText((Join-Path $src27 'release-manifest.sig'), (Sign-Bytes $m27Bytes $k1.Private) + "`n", (New-Object Text.UTF8Encoding($false)))
+    $r27 = Invoke-Boot -BootPath (Get-Boot -Sources @((Dir-Url $src27))) -RunDir (Join-Path $base27 'run')
+    Check ($r27.ExitCode -ne 0 -and -not (Test-Path -LiteralPath $marker27)) 'ZIP over signed size cap: rejected before install'
+    Check ($r27.Output -match '文件大小超过限制') 'ZIP over signed size cap: size limit reported'
+    Check ($r27.Leftover -eq 0) 'ZIP over signed size cap: temp cleaned up'
+
     Write-Output ("BOOTSTRAP_TESTS pass=" + $script:pass + " fail=" + $script:fail)
 } finally {
     if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }

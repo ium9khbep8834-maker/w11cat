@@ -83,6 +83,7 @@ namespace wst = winrt::Windows::Storage;
 #include "model/json.h"
 #include "model/app_registry.h"
 #include "model/category_model.h"
+#include "model/category_tree.h"
 #include "model/card_layout.h"
 #include "model/startmenu_classes.h"
 #include "storage/config_store.h"
@@ -106,17 +107,19 @@ static void LogUnknownException(int line) {
 }
 
 static std::atomic<bool> g_dirty{false};
-static void SaveConfigLocked() {
+static bool SaveConfigLocked() {
     if (g_configReadOnly) {
         // A newer, unsupported config file exists on disk. Never overwrite it:
         // in-memory edits stay for this session only, the file is preserved as-is.
         Log(L"[cfg] config is read-only (newer schema on disk); changes kept in memory, file NOT overwritten");
         g_dirty.store(true);
-        return;
+        return false;
     }
     std::string data = SerializeConfigLocked();
-    if (!WriteFileUtf8(g_cfgPath, data)) Log(L"[cfg] save FAILED path=%ls", g_cfgPath.c_str());
+    bool ok = WriteFileUtf8(g_cfgPath, data);
+    if (!ok) Log(L"[cfg] save FAILED path=%ls", g_cfgPath.c_str());
     g_dirty.store(true); // 配置变更：下一 tick 立即重放 ApplyPass + VisualPass
+    return ok;
 }
 
 // ============================================================ 运行时地址（集中定义在 rva_table.h）
@@ -261,7 +264,8 @@ static std::mutex g_uiSeq;   // 串行化 UI 任务投递（worker 与卸载流�
 
 // UI 线程数据（由 g_cfgMu 保护）
 static std::map<void*, std::wstring> g_customPtrToKey;     // group abi -> custom key
-static std::map<std::wstring, wf::IInspectable> g_customGroups; // custom key -> group object
+static std::map<std::wstring, wf::IInspectable> g_customGroups; // custom key -> group object (root or hidden nested)
+static void* g_lastCatGroupsVec = nullptr; // host rebuild detection for hidden/root custom groups
 static std::map<std::wstring, void*> g_ccImplByKey; // key -> CategoryControl 实现对象 this（OnCategoryOpened 用）
 static std::map<void*, void*> g_implByInner; // CategoryControl 内部 XAML 对象 -> 实现对象 this（由卡片元素反查）
 // 配置真正改变了应用归属的分组（cat:N / custom:id）：只有这些卡片的槽位需要修正
@@ -725,6 +729,18 @@ static void ApplyPass() {
         static void* lastVec = nullptr;
         if (vecRaw != lastVec) { Log(L"[vec] CategorizedGroups %p -> %p", lastVec, vecRaw); lastVec = vecRaw; }
     }
+    if (vecRaw != g_lastCatGroupsVec) {
+        // Native host rebuilt CategorizedGroups: all custom group VMs must be recreated
+        // so hidden nested groups never hold stale tile VMs.
+        if (g_lastCatGroupsVec) {
+            Log(L"[apply] CategorizedGroups vector changed; recreating custom groups (incl. hidden)");
+            g_customPtrToKey.clear();
+            g_customGroups.clear();
+            g_ccImplByKey.clear();
+            g_implByInner.clear();
+        }
+        g_lastCatGroupsVec = vecRaw;
+    }
     wf::IInspectable vecInsp{nullptr};
     winrt::attach_abi(vecInsp, vecRaw);
     auto vec = vecInsp.try_as<wfc::IVector<wf::IInspectable>>();
@@ -1028,12 +1044,13 @@ static void ApplyPass() {
         }
     }
 
-    // 2) Remove deleted custom groups.
+    // 2) Remove deleted custom groups (nested nodes are kept hidden for app VM observation).
     for (auto it = g_customGroups.begin(); it != g_customGroups.end();) {
-        if (!FindCustomByKey(it->first)) {
+        if (FindCustomNode(g_cfg, it->first) == nullptr) {
             void* abi = winrt::get_abi(it->second);
             RemoveFromVector(vec, abi);
             g_customPtrToKey.erase(abi);
+            g_ccImplByKey.erase(it->first);
             w11ui::ForgetCardSyncKey(it->first);
             w11perf::Add("custom.deleted", 1);
             Log(L"[apply] removed custom group %ls", it->first.c_str());
@@ -1043,11 +1060,13 @@ static void ApplyPass() {
         }
     }
 
-    // 3) Ensure custom groups exist and match the plan (one plan per cfg.customs, same order).
+    // 3) Ensure a native group exists for every custom node (root nodes visible in
+    //    CategorizedGroups, nested nodes kept as hidden app-VM containers) and match plan.
     {
     w11perf::Scope customScope("apply.syncCustom");
     for (size_t ci = 0; ci < g_cfg.customs.size(); ci++) {
         std::wstring key = CustomKey(g_cfg.customs[ci].id);
+        bool isRoot = g_cfg.customs[ci].parent.empty();
         GroupPlan const* plan = nullptr;
         if (ci < desiredState.customGroups.size() && desiredState.customGroups[ci].key == key) plan = &desiredState.customGroups[ci];
         else { for (auto const& g : desiredState.customGroups) { if (g.key == key) { plan = &g; break; } } }
@@ -1057,22 +1076,34 @@ static void ApplyPass() {
         auto it = g_customGroups.find(key);
         if (it != g_customGroups.end()) {
             void* abi = winrt::get_abi(it->second);
-            if (!VectorContainsAbi(vec, abi)) {
-                g_customPtrToKey.erase(abi);
-                g_customGroups.erase(it);
-                it = g_customGroups.end();
+            bool inVec = VectorContainsAbi(vec, abi);
+            if (inVec && !isRoot) {
+                // Became a nested category: keep the VM for app observation, remove its root card.
+                RemoveFromVector(vec, abi);
+                g_ccImplByKey.erase(key);
+                w11ui::ForgetCardSyncKey(key);
+                Log(L"[apply] hid nested custom group '%ls' key=%ls", groupName.c_str(), key.c_str());
+            } else if (inVec && isRoot) {
+                // already visible
+            } else if (!inVec && isRoot) {
+                // Root group vanished from the native vector (host rebuild or promotion): recreate it.
                 Log(L"[apply] custom group '%ls' vanished from vector, recreating", groupName.c_str());
+                g_customPtrToKey.erase(abi);
+                g_ccImplByKey.erase(key);
+                w11ui::ForgetCardSyncKey(key);
+                it = g_customGroups.erase(it);
             }
         }
         if (it == g_customGroups.end()) {
             wf::IInspectable grp = CreateGroup(groupName, desired);
             if (!grp) { customScope.fail(); continue; }
             void* abi = winrt::get_abi(grp);
-            vec.Append(grp);
+            if (isRoot) vec.Append(grp);
             g_customGroups[key] = grp;
             g_customPtrToKey[abi] = key;
             w11perf::Add("custom.created", 1);
-            Log(L"[apply] created custom group '%ls' key=%ls apps=%d abi=%p", groupName.c_str(), key.c_str(), (int)desired.size(), abi);
+            Log(L"[apply] created %ls custom group '%ls' key=%ls apps=%d abi=%p", isRoot ? L"visible" : L"hidden",
+                groupName.c_str(), key.c_str(), (int)desired.size(), abi);
         } else {
             void* abi = winrt::get_abi(it->second);
             std::vector<std::pair<AppId, void*>> cur;
@@ -1472,8 +1503,12 @@ static void RemoveAppFromCategory(std::wstring const& app, std::wstring const& k
 }
 static void ApplyRename(std::wstring const& key, std::wstring const& newName) {
     std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
-    if (auto* c = FindCustomByKey(key)) c->name = newName;
-    else g_cfg.renames[key] = newName;
+    if (IsCustomCategoryKey(key)) {
+        CategoryTreeResult r = RenameCustomCategoryNode(g_cfg, key, newName);
+        if (!r.ok) { Log(L"[cfg] Rename %ls rejected: %ls", key.c_str(), r.error.c_str()); return; }
+    } else {
+        g_cfg.renames[key] = newName;
+    }
     Log(L"[cfg] Rename %ls -> '%ls'", key.c_str(), newName.c_str());
     SaveConfigLocked();
 }
@@ -1490,32 +1525,84 @@ static void ApplyIcon(std::wstring const& key, std::wstring const& path, std::ws
     Log(L"[cfg] Icon %ls hasPath=%d hasGlyph=%d", key.c_str(), safePath.empty() ? 0 : 1, g.empty() ? 0 : 1);
     SaveConfigLocked();
 }
-static void CreateCustomCategory(std::wstring const& name) {
-    std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
-    std::wstring id = NewCustomId();
-    ConfigCreateCustom(g_cfg, id, name);
-    Log(L"[cfg] CreateCustom '%ls' id=%ls", name.c_str(), id.c_str());
-    SaveConfigLocked();
+static std::wstring UniqueSiblingNameLocked(std::wstring const& parent, std::wstring const& base) {
+    std::wstring candidate = base;
+    for (int suffix = 2;; suffix++) {
+        bool dup = false;
+        for (auto const& c : g_cfg.customs) {
+            if (c.parent == parent && c.name == candidate) { dup = true; break; }
+        }
+        if (!dup) return candidate;
+        candidate = base + L" " + std::to_wstring(suffix);
+    }
 }
-static void DeleteCustomCategory(std::wstring const& key) {
+static std::wstring NewUniqueCustomIdLocked() {
+    for (int i = 0; i < 100; i++) {
+        std::wstring id = NewCustomId();
+        if (FindCustomNode(g_cfg, CustomKey(id)) == nullptr) return id;
+    }
+    return L"";
+}
+static bool ApplyTreeMutationLocked(std::function<CategoryTreeResult(Config&)> const& fn, CategoryTreeResult& out) {
+    Config backup = g_cfg;
+    out = fn(g_cfg);
+    if (!out.ok) return false;
+    if (!SaveConfigLocked()) {
+        g_cfg = backup;
+        out.ok = false;
+        out.error = L"配置保存失败（只读或磁盘错误）";
+        return false;
+    }
+    return true;
+}
+static std::wstring CreateCustomCategory(std::wstring const& name, std::wstring const& parent) {
     std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
-    ConfigDeleteCustom(g_cfg, key);
-    g_cfg.icons.erase(key);
-    Log(L"[cfg] DeleteCustom %ls", key.c_str());
-    SaveConfigLocked();
+    std::wstring id = NewUniqueCustomIdLocked();
+    if (id.empty()) { Log(L"[cfg] CreateCustom failed: no free id"); return L""; }
+    CategoryTreeResult r;
+    bool ok = ApplyTreeMutationLocked([&](Config& cfg) {
+        return CreateCustomCategoryNode(cfg, id, name, parent);
+    }, r);
+    if (!ok) { Log(L"[cfg] CreateCustom '%ls' under '%ls' failed: %ls", name.c_str(), parent.c_str(), r.error.c_str()); return L""; }
+    Log(L"[cfg] CreateCustom '%ls' id=%ls parent=%ls", name.c_str(), id.c_str(), parent.c_str());
+    return CustomKey(id);
+}
+static bool DeleteCustomCategory(std::wstring const& key, bool recursive) {
+    std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+    CategoryTreeResult r;
+    bool ok = ApplyTreeMutationLocked([&](Config& cfg) {
+        return DeleteCustomCategoryNode(cfg, key, recursive);
+    }, r);
+    if (!ok) { Log(L"[cfg] DeleteCustom %ls failed: %ls", key.c_str(), r.error.c_str()); return false; }
+    Log(L"[cfg] DeleteCustom %ls recursive=%d %ls", key.c_str(), recursive ? 1 : 0, r.detail.c_str());
+    return true;
+}
+static std::vector<CategoryTarget> ListCategoryTargetsLocked(bool includeRoot) {
+    std::vector<std::wstring> nativeKeys;
+    for (auto const& kv : g_nativeNames) nativeKeys.push_back(KeyForCat(kv.first));
+    return ListCategoryTargets(g_cfg, nativeKeys, g_nativeNames, includeRoot);
 }
 static std::vector<std::pair<std::wstring, std::wstring>> ListCategories() {
     std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
     std::vector<std::pair<std::wstring, std::wstring>> out;
-    for (auto const& kv : g_nativeNames) {
-        std::wstring key = KeyForCat(kv.first);
-        std::wstring name = kv.second;
-        auto rn = g_cfg.renames.find(key);
-        if (rn != g_cfg.renames.end() && !rn->second.empty()) name = rn->second;
-        out.emplace_back(key, name);
-    }
-    for (auto const& c : g_cfg.customs) out.emplace_back(CustomKey(c.id), c.name);
+    for (auto const& t : ListCategoryTargetsLocked(false)) out.emplace_back(t.key, t.label);
     return out;
+}
+static std::vector<std::wstring> CurrentOrderedMemberNamesLocked(std::wstring const& key) {
+    std::vector<std::wstring> names;
+    std::set<std::wstring> seen;
+    auto addName = [&](std::wstring const& nm) {
+        if (nm.empty() || !seen.insert(nm).second) return;
+        if (EffectiveDestByName(g_cfg, g_appRegistry, nm) != key) return;
+        names.push_back(nm);
+    };
+    auto oit = g_cfg.appOrder.find(key);
+    if (oit != g_cfg.appOrder.end()) for (auto const& nm : oit->second) addName(nm);
+    if (auto const* node = FindCustomNode(g_cfg, key)) {
+        for (auto const& nm : node->apps) addName(nm);
+    }
+    for (auto const& nm : PresentUniqueNamesLocked()) addName(nm);
+    return names;
 }
 
 // ============================================================ 对话框（原生 ContentDialog）
@@ -1919,13 +2006,13 @@ static void ShowRemoveAppsDialog(std::wstring key) {
 
 static void ShowNewCategoryDialog() {
     auto panel = MakePanel();
-    panel.Children().Append(MakeHint(L"输入新分类的名称（创建后可在卡片右键菜单中添加应用、设置图标）："));
+    panel.Children().Append(MakeHint(L"输入新的根级分类名称（分类内创建子分类请使用卡片右键的「管理此分类…」）："));
     wuxc::TextBox tb;
     // 灰色占位文字：不真正预填文字，用户直接输入即可覆盖；不输入直接点「创建」则沿用该名字
     tb.PlaceholderText(L"我的分类");
     panel.Children().Append(tb);
     wuxc::ContentDialog dlg;
-    dlg.Title(box_value(hstring(L"新建自定义分类")));
+    dlg.Title(box_value(hstring(L"新建根级自定义分类")));
     dlg.Content(panel);
     dlg.PrimaryButtonText(L"创建");
     dlg.CloseButtonText(L"取消");
@@ -1937,38 +2024,519 @@ static void ShowNewCategoryDialog() {
         if (nn.empty()) nn = L"我的分类";
         {
             std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
-            // 同名时自动加序号，避免出现两个同名分类
-            std::wstring base = nn;
-            int suffix = 2;
-            for (;;) {
-                bool dup = false;
-                for (auto& c : g_cfg.customs) if (c.name == nn) { dup = true; break; }
-                if (!dup) break;
-                nn = base + L" " + std::to_wstring(suffix++).c_str();
-            }
-            CreateCustomCategory(nn);
+            nn = UniqueSiblingNameLocked(L"", nn);
         }
+        if (CreateCustomCategory(nn, L"").empty()) return;
         CommitChange();
     });
 }
 
 static void ShowDeleteDialog(std::wstring key) {
+    if (!IsCustomCategoryKey(key)) return;
     std::wstring name = CurrentDisplayNameFor(key);
+    size_t childCount = 0;
+    size_t appCount = 0;
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+        for (auto const& c : g_cfg.customs) if (c.parent == key) childCount++;
+        appCount = CurrentOrderedMemberNamesLocked(key).size();
+    }
     auto panel = MakePanel();
-    panel.Children().Append(MakeHint(L"确定要删除自定义分类「" + name + L"」吗？\n其中的应用将恢复到系统原有分类中。"));
+    panel.Children().Append(MakeHint(L"删除自定义分类「" + name + L"」（子分类 " + std::to_wstring(childCount) +
+        L" 个，直接应用 " + std::to_wstring(appCount) + L" 个）。\n默认：子分类提升到上一级，直接应用移动到上一级（父级是根目录时恢复到系统原分类）。"));
+    wuxc::CheckBox chk;
+    chk.Content(box_value(hstring(L"递归删除整个子树（所有子分类一并删除；其中的应用恢复到系统原分类）")));
+    chk.IsChecked(false);
+    panel.Children().Append(chk);
     wuxc::ContentDialog dlg;
     dlg.Title(box_value(hstring(L"删除分类")));
     dlg.Content(panel);
     dlg.PrimaryButtonText(L"删除");
     dlg.CloseButtonText(L"取消");
     dlg.DefaultButton(wuxc::ContentDialogButton::Close);
-    ShowDialog(dlg, [key](wuxc::ContentDialogResult r) {
+    ShowDialog(dlg, [key, chk](wuxc::ContentDialogResult r) {
         if (r != wuxc::ContentDialogResult::Primary) return;
-        {
-            std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
-            DeleteCustomCategory(key);
-        }
+        bool recursive = false;
+        try { auto v = chk.IsChecked(); recursive = v && v.Value(); } catch (...) { LogUnknownException(__LINE__); }
+        if (!DeleteCustomCategory(key, recursive)) return;
         CommitChange();
+    });
+}
+
+// ============================================================ 分类管理面板（嵌套树导航 / 子分类 / 应用管理）
+struct CategoryBrowserState {
+    wuxc::StackPanel panel{nullptr};
+    std::wstring current;
+    std::wstring flash;
+    bool confirmDelete = false;
+    bool pendingRecursive = false;
+};
+struct BrowserChildInfo {
+    std::wstring key;
+    std::wstring name;
+    size_t children = 0;
+    size_t apps = 0;
+    bool isNative = false;
+};
+struct BrowserSnapshot {
+    std::wstring current;
+    std::wstring name;
+    std::wstring parentKey;
+    bool isCustom = false;
+    bool isNative = false;
+    std::vector<std::wstring> pathLabels;
+    std::vector<BrowserChildInfo> children;
+    std::vector<std::wstring> apps;
+    std::vector<std::wstring> candidates;
+    std::vector<std::pair<std::wstring, std::wstring>> moveTargets;
+    std::vector<std::pair<std::wstring, std::wstring>> parentTargets;
+    std::wstring iconPath;
+    std::wstring iconGlyph;
+};
+static void RenderCategoryBrowser(std::shared_ptr<CategoryBrowserState> st);
+
+static BrowserSnapshot BuildCategoryBrowserSnapshot(std::wstring const& requested) {
+    BrowserSnapshot s;
+    std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+    std::wstring key = requested;
+    if (!key.empty() && !IsValidGroupTarget(g_cfg, key)) key.clear();
+    s.current = key;
+    s.name = key.empty() ? L"全部" : CategoryDisplayName(g_cfg, key, g_nativeNames);
+    s.isCustom = IsCustomCategoryKey(key) && FindCustomNode(g_cfg, key) != nullptr;
+    s.isNative = (!key.empty() && key.rfind(L"cat:", 0) == 0);
+    if (s.isCustom) s.parentKey = FindCustomNode(g_cfg, key)->parent;
+    if (!key.empty()) s.pathLabels = CategoryPathLabels(g_cfg, key, g_nativeNames);
+    auto icit = g_cfg.icons.find(key);
+    if (icit != g_cfg.icons.end()) { s.iconPath = icit->second.first; s.iconGlyph = icit->second.second; }
+    std::vector<std::wstring> nativeKeys;
+    for (auto const& kv : g_nativeNames) nativeKeys.push_back(KeyForCat(kv.first));
+    auto present = PresentUniqueNamesLocked();
+    std::map<std::wstring, size_t> appCountByKey;
+    for (auto const& nm : present) {
+        std::wstring d = EffectiveDestByName(g_cfg, g_appRegistry, nm);
+        if (!d.empty()) appCountByKey[d]++;
+    }
+    std::vector<std::wstring> childKeys = ChildCategoryKeys(g_cfg, key, nativeKeys);
+    for (auto const& ck : childKeys) {
+        BrowserChildInfo ci;
+        ci.key = ck;
+        ci.name = CategoryDisplayName(g_cfg, ck, g_nativeNames);
+        ci.isNative = (ck.rfind(L"cat:", 0) == 0);
+        for (auto const& c : g_cfg.customs) if (c.parent == ck) ci.children++;
+        auto ac = appCountByKey.find(ck);
+        if (ac != appCountByKey.end()) ci.apps = ac->second;
+        s.children.push_back(std::move(ci));
+    }
+    if (!key.empty()) {
+        s.apps = CurrentOrderedMemberNamesLocked(key);
+        for (auto const& nm : present) {
+            if (std::find(s.apps.begin(), s.apps.end(), nm) == s.apps.end()) s.candidates.push_back(nm);
+        }
+        s.moveTargets.emplace_back(L"", L"恢复到系统原分类（根）");
+        for (auto const& t : ListCategoryTargetsLocked(false)) {
+            if (t.key == key) continue;
+            s.moveTargets.emplace_back(t.key, t.label);
+        }
+    }
+    if (s.isCustom) {
+        s.parentTargets.emplace_back(L"", L"全部（根目录）");
+        for (auto const& t : ListCategoryTargetsLocked(false)) {
+            if (!IsValidCategoryParent(g_cfg, t.key, key)) continue;
+            s.parentTargets.emplace_back(t.key, t.label);
+        }
+    }
+    return s;
+}
+
+static void RenderCategoryBrowser(std::shared_ptr<CategoryBrowserState> st) {
+    if (!st || !st->panel) return;
+    BrowserSnapshot s = BuildCategoryBrowserSnapshot(st->current);
+    st->current = s.current;
+    auto panel = st->panel;
+    panel.Children().Clear();
+    auto addText = [&](std::wstring const& text, double opacity = 1.0) {
+        wuxc::TextBlock tb;
+        tb.Text(text);
+        tb.TextWrapping(wux::TextWrapping::Wrap);
+        tb.Opacity(opacity);
+        panel.Children().Append(tb);
+    };
+    auto addTitle = [&](std::wstring const& text) {
+        wuxc::TextBlock tb;
+        tb.Text(text);
+        tb.FontSize(16);
+        panel.Children().Append(tb);
+    };
+    auto makeButton = [&](std::wstring const& text, std::function<void()> fn) {
+        wuxc::Button b;
+        b.Content(box_value(hstring(text)));
+        b.MinWidth(80);
+        auto fnCopy = std::make_shared<std::function<void()>>(std::move(fn));
+        b.Click([fnCopy](wf::IInspectable const&, wux::RoutedEventArgs const&) {
+            try { (*fnCopy)(); } catch (hresult_error const& e) { Log(L"[browser] click hresult 0x%08X", (unsigned)e.code().value); } catch (...) { LogUnknownException(__LINE__); }
+        });
+        return b;
+    };
+    auto makeRow = [&]() {
+        wuxc::StackPanel row;
+        row.Orientation(wuxc::Orientation::Horizontal);
+        row.Spacing(6);
+        return row;
+    };
+    auto setFlash = [&](std::wstring const& msg) { st->flash = msg; };
+
+    // Header / path / back
+    {
+        std::wstring path = L"全部";
+        for (auto const& lbl : s.pathLabels) { path += L" › "; path += lbl; }
+        addText(L"当前位置：" + path);
+        auto row = makeRow();
+        if (!s.current.empty()) {
+            auto parent = s.parentKey;
+            row.Children().Append(makeButton(L"← 返回上一级", [st, parent]() {
+                st->flash.clear(); st->confirmDelete = false; st->current = parent; RenderCategoryBrowser(st);
+            }));
+            row.Children().Append(makeButton(L"回到根目录", [st]() {
+                st->flash.clear(); st->confirmDelete = false; st->current.clear(); RenderCategoryBrowser(st);
+            }));
+        }
+        if (row.Children().Size() > 0) panel.Children().Append(row);
+    }
+    if (!st->flash.empty()) addText(L"提示：" + st->flash, 0.95);
+    if (!s.current.empty() && s.pathLabels.size() > 0) {
+        addTitle((s.isNative ? L"分类：" : L"自定义分类：") + s.name);
+    } else if (s.current.empty()) {
+        addTitle(L"全部分类");
+        addText(L"点击分类进入；在分类内可以新建子分类、管理应用、移动分类和删除分类。", 0.8);
+    }
+
+    if (s.current.empty()) {
+        // Root view: list native + root custom categories, create root category.
+        addTitle(L"分类列表");
+        if (s.children.empty()) addText(L"暂无分类。", 0.8);
+        for (auto const& c : s.children) {
+            wuxc::StackPanel row = makeRow();
+            auto childKey = c.key;
+            std::wstring label = L"▸ " + c.name + L"（子分类 " + std::to_wstring(c.children) + L" · 应用 " + std::to_wstring(c.apps) + L"）";
+            auto b = makeButton(label, [st, childKey]() {
+                st->flash.clear(); st->confirmDelete = false; st->current = childKey; RenderCategoryBrowser(st);
+            });
+            b.MinWidth(360);
+            row.Children().Append(b);
+            panel.Children().Append(row);
+        }
+        addTitle(L"新建根级分类");
+        auto row = makeRow();
+        wuxc::TextBox tb;
+        tb.PlaceholderText(L"新分类名称（可留空，默认「我的分类」）");
+        tb.Width(320);
+        row.Children().Append(tb);
+        row.Children().Append(makeButton(L"创建根分类", [st, tb]() {
+            std::wstring nn = tb.Text().c_str();
+            TrimW(nn);
+            if (nn.empty()) nn = L"我的分类";
+            {
+                std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+                nn = UniqueSiblingNameLocked(L"", nn);
+            }
+            std::wstring key = CreateCustomCategory(nn, L"");
+            if (key.empty()) {
+                st->flash = L"创建失败（请检查配置是否可写/名称是否合法）";
+                RenderCategoryBrowser(st);
+                return;
+            }
+            CommitChange();
+            st->flash = L"已创建根级分类「" + nn + L"」";
+            RenderCategoryBrowser(st);
+        }));
+        panel.Children().Append(row);
+        return;
+    }
+
+    // ---- current category actions ----
+    {
+        addTitle(L"分类设置");
+        // rename
+        {
+            auto row = makeRow();
+            wuxc::TextBox tb;
+            tb.Text(s.name);
+            tb.Width(240);
+            row.Children().Append(tb);
+            auto curKey = s.current;
+            row.Children().Append(makeButton(L"保存名称", [st, tb, curKey]() {
+                std::wstring nn = tb.Text().c_str();
+                TrimW(nn);
+                if (nn.empty()) { st->flash = L"名称不能为空"; RenderCategoryBrowser(st); return; }
+                { std::lock_guard<std::recursive_mutex> lk(g_cfgMu); ApplyRename(curKey, nn); }
+                CommitChange();
+                st->flash = L"名称已保存";
+                RenderCategoryBrowser(st);
+            }));
+            panel.Children().Append(row);
+        }
+        // icon (path + optional glyph code)
+        {
+            auto row = makeRow();
+            wuxc::TextBox tbPath;
+            tbPath.Text(s.iconPath);
+            tbPath.PlaceholderText(L"图标图片路径（PNG/JPG/ICO/BMP，可留空）");
+            tbPath.Width(270);
+            row.Children().Append(tbPath);
+            wuxc::TextBox tbGlyph;
+            tbGlyph.Text(s.iconGlyph);
+            tbGlyph.PlaceholderText(L"内置符号（可留空）");
+            tbGlyph.Width(110);
+            row.Children().Append(tbGlyph);
+            auto curKey = s.current;
+            row.Children().Append(makeButton(L"保存图标", [st, tbPath, tbGlyph, curKey]() {
+                std::wstring pth = tbPath.Text().c_str();
+                std::wstring gly = tbGlyph.Text().c_str();
+                TrimW(pth); TrimW(gly);
+                { std::lock_guard<std::recursive_mutex> lk(g_cfgMu); ApplyIcon(curKey, pth, gly); }
+                CommitChange();
+                st->flash = (pth.empty() && gly.empty()) ? L"已清除自定义图标" : L"图标已保存";
+                RenderCategoryBrowser(st);
+            }));
+            panel.Children().Append(row);
+        }
+        if (s.isCustom) {
+            // move category to another parent
+            {
+                auto row = makeRow();
+                wuxc::ComboBox cb;
+                for (auto const& t : s.parentTargets) cb.Items().Append(box_value(hstring(t.second)));
+                if (!s.parentTargets.empty()) cb.SelectedIndex(0);
+                cb.Width(300);
+                row.Children().Append(cb);
+                auto curKey = s.current;
+                row.Children().Append(makeButton(L"移动分类到此", [st, cb, curKey, s]() {
+                    int idx = cb.SelectedIndex();
+                    if (idx < 0 || idx >= (int)s.parentTargets.size()) { st->flash = L"请选择目标位置"; RenderCategoryBrowser(st); return; }
+                    std::wstring target = s.parentTargets[(size_t)idx].first;
+                    CategoryTreeResult r;
+                    bool ok = false;
+                    {
+                        std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+                        ok = ApplyTreeMutationLocked([&](Config& cfg) { return MoveCustomCategoryNode(cfg, curKey, target); }, r);
+                    }
+                    if (!ok) { st->flash = L"移动失败：" + r.error; RenderCategoryBrowser(st); return; }
+                    CommitChange();
+                    st->flash = L"分类已移动（子分类与应用保留）";
+                    RenderCategoryBrowser(st);
+                }));
+                panel.Children().Append(row);
+            }
+            // sibling order + delete
+            {
+                auto row = makeRow();
+                auto curKey = s.current;
+                row.Children().Append(makeButton(L"同级上移", [st, curKey]() {
+                    CategoryTreeResult r; bool ok = false;
+                    { std::lock_guard<std::recursive_mutex> lk(g_cfgMu); ok = ApplyTreeMutationLocked([&](Config& cfg) { return ReorderCustomCategoryNode(cfg, curKey, -1); }, r); }
+                    if (!ok) { st->flash = L"上移失败：" + r.error; RenderCategoryBrowser(st); return; }
+                    CommitChange(); st->flash = L"顺序已调整"; RenderCategoryBrowser(st);
+                }));
+                row.Children().Append(makeButton(L"同级下移", [st, curKey]() {
+                    CategoryTreeResult r; bool ok = false;
+                    { std::lock_guard<std::recursive_mutex> lk(g_cfgMu); ok = ApplyTreeMutationLocked([&](Config& cfg) { return ReorderCustomCategoryNode(cfg, curKey, 1); }, r); }
+                    if (!ok) { st->flash = L"下移失败：" + r.error; RenderCategoryBrowser(st); return; }
+                    CommitChange(); st->flash = L"顺序已调整"; RenderCategoryBrowser(st);
+                }));
+                panel.Children().Append(row);
+            }
+            if (!st->confirmDelete) {
+                auto row = makeRow();
+                wuxc::CheckBox chk;
+                chk.Content(box_value(hstring(L"递归删除整个子树（应用恢复到系统分类）")));
+                chk.IsChecked(false);
+                row.Children().Append(chk);
+                auto curKey = s.current;
+                row.Children().Append(makeButton(L"删除当前分类…", [st, chk, curKey]() {
+                    bool rec = false;
+                    try { auto v = chk.IsChecked(); rec = v && v.Value(); } catch (...) { LogUnknownException(__LINE__); }
+                    st->pendingRecursive = rec;
+                    st->confirmDelete = true;
+                    RenderCategoryBrowser(st);
+                }));
+                panel.Children().Append(row);
+                addText(s.isCustom ? L"删除说明：默认把子分类提升到上一级、直接应用移动到上一级；勾选递归则删除整个子树。" : L"", 0.7);
+            } else {
+                auto row = makeRow();
+                std::wstring warn = st->pendingRecursive
+                    ? L"确认递归删除分类「" + s.name + L"」及其全部子分类？其中的应用将恢复到系统原分类。"
+                    : L"确认删除分类「" + s.name + L"」？子分类将提升到上一级，直接应用移动到上一级。";
+                wuxc::TextBlock wtb; wtb.Text(warn); wtb.TextWrapping(wux::TextWrapping::Wrap); wtb.Opacity(0.95);
+                panel.Children().Append(wtb);
+                auto curKey = s.current;
+                auto parentKey = s.parentKey;
+                bool rec = st->pendingRecursive;
+                row.Children().Append(makeButton(L"确认删除", [st, curKey, parentKey, rec]() {
+                    bool ok = DeleteCustomCategory(curKey, rec);
+                    if (!ok) { st->flash = L"删除失败（分类可能已不存在或配置不可写）"; st->confirmDelete = false; RenderCategoryBrowser(st); return; }
+                    CommitChange();
+                    st->confirmDelete = false;
+                    st->current = parentKey;
+                    st->flash = L"分类已删除";
+                    RenderCategoryBrowser(st);
+                }));
+                row.Children().Append(makeButton(L"取消", [st]() {
+                    st->confirmDelete = false; st->pendingRecursive = false; RenderCategoryBrowser(st);
+                }));
+                panel.Children().Append(row);
+            }
+        }
+    }
+
+    // ---- children ----
+    {
+        addTitle(L"子分类（" + std::to_wstring(s.children.size()) + L"）");
+        if (s.children.empty()) addText(L"当前没有子分类。", 0.8);
+        for (auto const& c : s.children) {
+            auto row = makeRow();
+            auto childKey = c.key;
+            std::wstring label = L"▸ " + c.name + L"（子分类 " + std::to_wstring(c.children) + L" · 应用 " + std::to_wstring(c.apps) + L"）";
+            auto b = makeButton(label, [st, childKey]() {
+                st->flash.clear(); st->confirmDelete = false; st->current = childKey; RenderCategoryBrowser(st);
+            });
+            b.MinWidth(360);
+            row.Children().Append(b);
+            panel.Children().Append(row);
+        }
+        auto row = makeRow();
+        wuxc::TextBox tb;
+        tb.PlaceholderText(L"新子分类名称（默认「我的分类」）");
+        tb.Width(300);
+        row.Children().Append(tb);
+        auto curKey = s.current;
+        row.Children().Append(makeButton(L"新建子分类", [st, tb, curKey]() {
+            std::wstring nn = tb.Text().c_str();
+            TrimW(nn);
+            if (nn.empty()) nn = L"我的分类";
+            {
+                std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+                nn = UniqueSiblingNameLocked(curKey, nn);
+            }
+            std::wstring key = CreateCustomCategory(nn, curKey);
+            if (key.empty()) { st->flash = L"创建子分类失败（父分类无效或配置不可写）"; RenderCategoryBrowser(st); return; }
+            CommitChange();
+            st->flash = L"已在当前分类内创建子分类「" + nn + L"」";
+            RenderCategoryBrowser(st);
+        }));
+        panel.Children().Append(row);
+    }
+
+    // ---- apps in current category ----
+    {
+        addTitle(L"本分类应用（" + std::to_wstring(s.apps.size()) + L"）");
+        if (s.apps.empty()) addText(L"当前分类没有直接应用。可在下方添加或移动应用。", 0.8);
+        for (auto const& app : s.apps) {
+            auto row = makeRow();
+            wuxc::TextBlock nt;
+            nt.Text(app);
+            nt.MinWidth(190);
+            nt.TextWrapping(wux::TextWrapping::NoWrap);
+            row.Children().Append(nt);
+            auto curKey = s.current;
+            auto appsSnapshot = s.apps;
+            row.Children().Append(makeButton(L"↑", [st, curKey, app, appsSnapshot]() {
+                CategoryTreeResult r; bool ok = false;
+                { std::lock_guard<std::recursive_mutex> lk(g_cfgMu); ok = ApplyTreeMutationLocked([&](Config& cfg) { return MoveAppInGroup(cfg, curKey, app, -1, appsSnapshot); }, r); }
+                if (!ok) { st->flash = L"调整顺序失败：" + r.error; RenderCategoryBrowser(st); return; }
+                CommitChange(); RenderCategoryBrowser(st);
+            }));
+            row.Children().Append(makeButton(L"↓", [st, curKey, app, appsSnapshot]() {
+                CategoryTreeResult r; bool ok = false;
+                { std::lock_guard<std::recursive_mutex> lk(g_cfgMu); ok = ApplyTreeMutationLocked([&](Config& cfg) { return MoveAppInGroup(cfg, curKey, app, 1, appsSnapshot); }, r); }
+                if (!ok) { st->flash = L"调整顺序失败：" + r.error; RenderCategoryBrowser(st); return; }
+                CommitChange(); RenderCategoryBrowser(st);
+            }));
+            row.Children().Append(makeButton(L"移出", [st, curKey, app]() {
+                RemoveAppFromCategory(app, curKey);
+                CommitChange();
+                st->flash = L"已将「" + app + L"」移出当前分类";
+                RenderCategoryBrowser(st);
+            }));
+            panel.Children().Append(row);
+        }
+        // add candidate
+        if (!s.candidates.empty()) {
+            auto row = makeRow();
+            addText(L"添加应用：", 0.85);
+            wuxc::ComboBox cb;
+            for (auto const& nm : s.candidates) cb.Items().Append(box_value(hstring(nm)));
+            cb.SelectedIndex(0);
+            cb.Width(240);
+            row.Children().Append(cb);
+            auto curKey = s.current;
+            auto cand = s.candidates;
+            row.Children().Append(makeButton(L"添加到此分类", [st, cb, curKey, cand]() {
+                int idx = cb.SelectedIndex();
+                if (idx < 0 || idx >= (int)cand.size()) { st->flash = L"请选择要添加的应用"; RenderCategoryBrowser(st); return; }
+                std::wstring app = cand[(size_t)idx];
+                CategoryTreeResult r; bool ok = false;
+                { std::lock_guard<std::recursive_mutex> lk(g_cfgMu); ok = ApplyTreeMutationLocked([&](Config& cfg) { return MoveAppToCategoryNode(cfg, g_appRegistry, app, curKey); }, r); }
+                if (!ok) { st->flash = L"添加失败：" + r.error; RenderCategoryBrowser(st); return; }
+                CommitChange();
+                st->flash = L"已将「" + app + L"」添加到此分类";
+                RenderCategoryBrowser(st);
+            }));
+            panel.Children().Append(row);
+        } else {
+            addText(L"没有可添加的应用（所有应用都已在当前分类中）。", 0.7);
+        }
+        // move app to another category / root
+        if (!s.apps.empty() && !s.moveTargets.empty()) {
+            auto row = makeRow();
+            addText(L"移动应用：", 0.85);
+            wuxc::ComboBox cbApp;
+            for (auto const& nm : s.apps) cbApp.Items().Append(box_value(hstring(nm)));
+            cbApp.SelectedIndex(0);
+            cbApp.Width(180);
+            row.Children().Append(cbApp);
+            wuxc::ComboBox cbTo;
+            for (auto const& t : s.moveTargets) cbTo.Items().Append(box_value(hstring(t.second)));
+            cbTo.SelectedIndex(0);
+            cbTo.Width(260);
+            row.Children().Append(cbTo);
+            auto curKey = s.current;
+            auto appsList = s.apps;
+            auto targetsList = s.moveTargets;
+            row.Children().Append(makeButton(L"移动", [st, cbApp, cbTo, curKey, appsList, targetsList]() {
+                int ai = cbApp.SelectedIndex();
+                int ti = cbTo.SelectedIndex();
+                if (ai < 0 || ai >= (int)appsList.size() || ti < 0 || ti >= (int)targetsList.size()) { st->flash = L"请选择应用和目标分类"; RenderCategoryBrowser(st); return; }
+                std::wstring app = appsList[(size_t)ai];
+                std::wstring target = targetsList[(size_t)ti].first;
+                std::wstring targetLabel = targetsList[(size_t)ti].second;
+                CategoryTreeResult r; bool ok = false;
+                { std::lock_guard<std::recursive_mutex> lk(g_cfgMu); ok = ApplyTreeMutationLocked([&](Config& cfg) { return MoveAppToCategoryNode(cfg, g_appRegistry, app, target); }, r); }
+                if (!ok) { st->flash = L"移动失败：" + r.error; RenderCategoryBrowser(st); return; }
+                CommitChange();
+                st->flash = (target.empty() ? (L"已将「" + app + L"」恢复到系统原分类") : (L"已将「" + app + L"」移动到「" + targetLabel + L"」"));
+                RenderCategoryBrowser(st);
+            }));
+            panel.Children().Append(row);
+        }
+    }
+}
+
+static void ShowCategoryBrowser(std::wstring key) {
+    auto st = std::make_shared<CategoryBrowserState>();
+    st->current = key;
+    st->panel = MakePanel();
+    st->panel.Spacing(6);
+    wuxc::ScrollViewer sv;
+    sv.MaxHeight(560);
+    sv.VerticalScrollBarVisibility(wuxc::ScrollBarVisibility::Auto);
+    sv.Content(st->panel);
+    RenderCategoryBrowser(st);
+    wuxc::ContentDialog dlg;
+    dlg.Title(box_value(hstring(L"w11cat 分类管理")));
+    dlg.Content(sv);
+    dlg.CloseButtonText(L"关闭");
+    ShowDialog(dlg, [st](wuxc::ContentDialogResult) {
+        try { st->panel = nullptr; } catch (...) {}
     });
 }
 
@@ -1994,6 +2562,18 @@ static wuxc::MenuFlyoutItem MakeMenuItem(std::wstring const& text, std::wstring 
 }
 // 追加「将 app 移动到其它分类」的扁平菜单项（系统 XAML 的 MenuFlyout 不支持二级菜单再嵌套二级菜单，故平铺）
 static void AppendMoveTargetItems(wfc::IVector<wuxc::MenuFlyoutItemBase> const& items, std::wstring const& key, std::wstring const& appName) {
+    if (appName.empty()) return;
+    {
+        auto appCopy = appName;
+        items.Append(MakeMenuItem(L"恢复到系统原分类（根）", L"", [appCopy]() {
+            {
+                std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
+                RestoreAppToSystemCategory(g_cfg, appCopy);
+            }
+            CommitChange();
+        }));
+        items.Append(wuxc::MenuFlyoutSeparator());
+    }
     for (auto const& t : ListCategories()) {
         if (t.first == key) continue;
         auto appCopy = appName;
@@ -2125,6 +2705,10 @@ static void AppendCategoryActions(wfc::IVector<wuxc::MenuFlyoutItemBase> const& 
             items.Append(MakeMenuItem(L"打开分类", L"\uE8A7", [ek]() { ExpandCategoryByKey(ek); }));
         }
     }
+    {
+        auto k = key;
+        items.Append(MakeMenuItem(L"管理此分类（子分类 / 应用）…", L"\uE8A7", [k]() { ShowCategoryBrowser(k); }));
+    }
     if (!appName.empty()) {
         if (includeMoveSub) {
             wuxc::MenuFlyoutSubItem sub;
@@ -2166,7 +2750,7 @@ static void AppendCategoryActions(wfc::IVector<wuxc::MenuFlyoutItemBase> const& 
         items.Append(MakeMenuItem(L"删除分类…", L"\uE74D", [k]() { ShowDeleteDialog(k); }));
     }
     items.Append(wuxc::MenuFlyoutSeparator());
-    items.Append(MakeMenuItem(L"新建分类…", L"\uE710", []() { ShowNewCategoryDialog(); }));
+    items.Append(MakeMenuItem(L"在根目录新建分类…", L"\uE710", []() { ShowNewCategoryDialog(); }));
 }
 
 // 用现代 ShowAt(target, FlyoutShowOptions) 弹出菜单（与原生 StartMenu 的调用方式一致）。
@@ -2228,7 +2812,8 @@ static void PostUi(std::function<void()> fn) {
 // 「全部 / 类别」网格空白处（含卡片间隙与标题栏）右键：弹出「新建分类…」
 static void ShowBlankAreaMenu(wux::FrameworkElement anchor, wf::Point const& pt) {
     wuxc::MenuFlyout menu;
-    menu.Items().Append(MakeMenuItem(L"新建分类…", L"\uE710", []() { ShowNewCategoryDialog(); }));
+    menu.Items().Append(MakeMenuItem(L"新建根级分类…", L"\uE710", []() { ShowNewCategoryDialog(); }));
+    menu.Items().Append(MakeMenuItem(L"分类管理（子分类 / 应用）…", L"\uE8A7", []() { ShowCategoryBrowser(L""); }));
     g_activeMenu = menu;
     ShowMenuAt(menu, anchor, pt);
 }
@@ -3068,6 +3653,7 @@ static void ResetRuntimeStateForInit() {
     { std::lock_guard<std::mutex> t(g_taskMu); g_uiTask = nullptr; }
     g_customPtrToKey.clear();
     g_customGroups.clear();
+    g_lastCatGroupsVec = nullptr;
     g_ccImplByKey.clear();
     g_implByInner.clear();
     g_dirtyKeys.clear();

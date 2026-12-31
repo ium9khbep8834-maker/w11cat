@@ -2148,6 +2148,13 @@ static bool CanExpandCategory(std::wstring const& key) {
     }
     if (!impl) return false;
     if (KeyFromCategoryImpl(impl) == key) return true;
+    // 开始菜单重开（卡片/组对象重建）后，CategoryControl 的 inner 指针可能已换绑：
+    // 先按当前 inner 刷新映射再校验一次，避免误丢弃仍然有效的 impl（否则「打开分类」会消失）。
+    RecordCcImpl(key, impl, nullptr, L"refresh");
+    if (KeyFromCategoryImpl(impl) == key) {
+        Log(L"[card] impl refreshed key=%ls impl=%p", key.c_str(), impl);
+        return true;
+    }
     std::lock_guard<std::recursive_mutex> lk(g_cfgMu);
     auto it = g_ccImplByKey.find(key);
     if (it != g_ccImplByKey.end() && it->second == impl) g_ccImplByKey.erase(it);
@@ -2653,10 +2660,15 @@ static void PanelLayerDetachUi() {
         if (g_pl.hostGrid && g_pl.layer) {
             auto kids = g_pl.hostGrid.Children();
             void* labi = winrt::get_abi(g_pl.layer);
+            int removed = 0;
             for (uint32_t i = kids.Size(); i > 0; i--) {
                 auto k = kids.GetAt(i - 1);
-                if (k && winrt::get_abi(k) == labi) kids.RemoveAt(i - 1);
+                if (!k) continue;
+                // Children() 存的是 UIElement，与 StackPanel 的接口指针不同，必须按同一接口比较后再移除
+                auto sp = k.try_as<wuxc::StackPanel>();
+                if (sp && winrt::get_abi(sp) == labi) { kids.RemoveAt(i - 1); removed++; }
             }
+            Log(L"[nav] layer removed from tree count=%d", removed);
         }
     } catch (...) { LogUnknownException(__LINE__); }
     g_pl = PanelLayerState{};

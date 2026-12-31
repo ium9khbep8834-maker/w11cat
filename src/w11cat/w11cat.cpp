@@ -1001,6 +1001,7 @@ static void ApplyPass() {
             void* abi = winrt::get_abi(it->second);
             RemoveFromVector(vec, abi);
             g_customPtrToKey.erase(abi);
+            w11ui::ForgetCardSyncKey(it->first);
             w11perf::Add("custom.deleted", 1);
             Log(L"[apply] removed custom group %ls", it->first.c_str());
             it = g_customGroups.erase(it);

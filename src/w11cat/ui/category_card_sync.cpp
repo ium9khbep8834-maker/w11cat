@@ -19,32 +19,100 @@ namespace {
 std::mutex g_stackMu;
 std::map<std::wstring, wf::IInspectable> g_stackCache;
 
-void ClearObservableVector(wfc::IObservableVector<wf::IInspectable> const& v) {
-    while (v.Size() > 0) v.RemoveAt(v.Size() - 1);
+bool SameVector(wfc::IVector<wf::IInspectable> const& vec,
+                std::vector<wf::IInspectable> const& items) {
+    uint32_t cur = vec.Size();
+    if (cur != (uint32_t)items.size()) return false;
+    for (uint32_t i = 0; i < cur; i++) {
+        auto e = vec.GetAt(i);
+        if (!e || winrt::get_abi(e) != winrt::get_abi(items[i])) return false;
+    }
+    return true;
 }
 
-bool RewriteVectorItems(wfc::IVector<wf::IInspectable> const& vec,
-                        std::vector<wf::IInspectable> const& items, bool& changed) {
+// Incremental vector rewrite: remove obsolete items, move/insert missing ones in
+// order, trim extra tail items. Never clears the collection wholesale, so a
+// transient failure cannot leave an empty card / overflow stack.
+void ApplyVectorItems(wfc::IVector<wf::IInspectable> const& vec,
+                      std::vector<wf::IInspectable> const& items, bool& changed) {
     changed = false;
-    uint32_t cur = vec.Size();
-    bool same = cur == (uint32_t)items.size();
-    if (same) {
-        for (uint32_t i = 0; i < cur; i++) {
+    std::vector<void*> wantAbis;
+    wantAbis.reserve(items.size());
+    for (auto const& o : items) wantAbis.push_back(o ? winrt::get_abi(o) : nullptr);
+
+    for (uint32_t i = vec.Size(); i > 0; i--) {
+        auto e = vec.GetAt(i - 1);
+        void* a = e ? winrt::get_abi(e) : nullptr;
+        bool keep = false;
+        for (void* w : wantAbis) {
+            if (w && w == a) { keep = true; break; }
+        }
+        if (!keep) { vec.RemoveAt(i - 1); changed = true; }
+    }
+    for (uint32_t i = 0; i < (uint32_t)items.size(); i++) {
+        void* want = wantAbis[i];
+        if (i < vec.Size()) {
             auto e = vec.GetAt(i);
-            if (!e || winrt::get_abi(e) != winrt::get_abi(items[i])) { same = false; break; }
+            if (e && winrt::get_abi(e) == want) continue;
+            for (uint32_t j = vec.Size(); j > i; j--) {
+                auto ej = vec.GetAt(j - 1);
+                if (ej && winrt::get_abi(ej) == want) { vec.RemoveAt(j - 1); break; }
+            }
+            vec.InsertAt(i, items[i]);
+            changed = true;
+        } else {
+            vec.Append(items[i]);
+            changed = true;
         }
     }
-    if (same) return true;
-    try {
-        while (vec.Size() > 0) vec.RemoveAt(vec.Size() - 1);
-        for (auto const& o : items) vec.Append(o);
+    while (vec.Size() > (uint32_t)items.size()) {
+        vec.RemoveAt(vec.Size() - 1);
         changed = true;
+    }
+}
+
+// Returns true when the vector now matches `items` (including no-op), false on
+// any WinRT failure. On failure, tries to restore the previous content
+// incrementally; `previousOut` (when non-null) receives the content before a
+// successful rewrite so a caller can roll back a multi-collection update.
+bool SyncVectorItems(wfc::IVector<wf::IInspectable> const& vec,
+                     std::vector<wf::IInspectable> const& items, bool& changed,
+                     std::vector<wf::IInspectable>* previousOut = nullptr) {
+    changed = false;
+    std::vector<wf::IInspectable> backup;
+    bool haveBackup = false;
+    try {
+        if (SameVector(vec, items)) return true;
+        uint32_t cur = vec.Size();
+        backup.reserve(cur);
+        for (uint32_t i = 0; i < cur; i++) backup.push_back(vec.GetAt(i));
+        haveBackup = true;
+        ApplyVectorItems(vec, items, changed);
+        if (changed && previousOut) *previousOut = backup;
         return true;
     } catch (hresult_error const& e) {
-        Log(L"[card] stack rewrite failed hresult 0x%08X", (unsigned)e.code().value);
+        Log(L"[card] vector sync failed hresult 0x%08X", (unsigned)e.code().value);
+        if (haveBackup) {
+            try {
+                bool dummy = false;
+                ApplyVectorItems(vec, backup, dummy);
+            } catch (...) {
+                Log(L"[card] vector rollback failed (unknown exception)");
+            }
+        }
+        changed = false;
         return false;
     } catch (...) {
-        Log(L"[card] stack rewrite failed (unknown exception)");
+        Log(L"[card] vector sync failed (unknown exception)");
+        if (haveBackup) {
+            try {
+                bool dummy = false;
+                ApplyVectorItems(vec, backup, dummy);
+            } catch (...) {
+                Log(L"[card] vector rollback failed (unknown exception)");
+            }
+        }
+        changed = false;
         return false;
     }
 }
@@ -55,6 +123,13 @@ void ResetCardSyncState() {
     std::lock_guard<std::mutex> lk(g_stackMu);
     g_stackCache.clear();
     w11perf::Gauge("cache.stack", 0.0);
+}
+
+void ForgetCardSyncKey(std::wstring const& key) {
+    std::lock_guard<std::mutex> lk(g_stackMu);
+    if (g_stackCache.erase(key) > 0) {
+        w11perf::Gauge("cache.stack", (double)g_stackCache.size());
+    }
 }
 
 void SyncCardItems(wuxc::ItemsControl const& ic, std::wstring const& key,
@@ -117,6 +192,7 @@ void SyncCardItems(wuxc::ItemsControl const& ic, std::wstring const& key,
 
     wf::IInspectable stackObj{nullptr};
     bool stackFound = false;
+    bool stackReadFailed = false;
     {
         w11perf::Scope classifyScope("card.classify");
         uint32_t cur = ov.Size();
@@ -133,19 +209,28 @@ void SyncCardItems(wuxc::ItemsControl const& ic, std::wstring const& key,
                     w11perf::Scope stackReadScope("card.stackRead");
                     try {
                         auto iv = el.try_as<wfc::IVector<wf::IInspectable>>();
-                        if (iv) {
-                            uint32_t inner = iv.Size();
-                            w11perf::Add("card.stackReadItems", inner);
-                            for (uint32_t k = 0; k < inner; k++) addPreviewItem(iv.GetAt(k));
+                        if (!iv) {
+                            stackReadFailed = true;
+                            stackReadScope.fail();
+                            w11perf::Add("card.fail.stackRead", 1);
+                            Log(L"[card] stack read failed key=%ls reason=not-vector", key.c_str());
+                            break;
                         }
+                        uint32_t inner = iv.Size();
+                        w11perf::Add("card.stackReadItems", inner);
+                        for (uint32_t k = 0; k < inner; k++) addPreviewItem(iv.GetAt(k));
                     } catch (hresult_error const& e) {
+                        stackReadFailed = true;
                         stackReadScope.fail();
                         w11perf::Add("card.fail.stackRead", 1);
                         Log(L"[card] stack read failed key=%ls hresult 0x%08X", key.c_str(), (unsigned)e.code().value);
+                        break;
                     } catch (...) {
+                        stackReadFailed = true;
                         stackReadScope.fail();
                         w11perf::Add("card.fail.stackRead", 1);
                         Log(L"[card] stack read failed key=%ls unknown exception", key.c_str());
+                        break;
                     }
                     continue;
                 }
@@ -156,6 +241,12 @@ void SyncCardItems(wuxc::ItemsControl const& ic, std::wstring const& key,
         w11perf::Add("card.preview.nested", opaqueObjs.size());
         w11perf::Add("card.preview.unknownTiles", unknownTiles);
     }
+    if (stackReadFailed) {
+        // Keep the previous valid ItemsSource/stack entirely: a failed read is
+        // never interpreted as removed apps or used to overwrite live content.
+        syncScope.fail();
+        return;
+    }
     if (!stackObj) stackObj = cachedStack;
     if (stackFound && stackObj) {
         std::lock_guard<std::mutex> lk(g_stackMu);
@@ -165,7 +256,17 @@ void SyncCardItems(wuxc::ItemsControl const& ic, std::wstring const& key,
     wfc::IVector<wf::IInspectable> stackVec{nullptr};
     {
         w11perf::Scope stackLookupScope("card.stackLookup");
-        if (stackObj) stackVec = stackObj.try_as<wfc::IVector<wf::IInspectable>>();
+        if (stackObj) {
+            try { stackVec = stackObj.try_as<wfc::IVector<wf::IInspectable>>(); } catch (...) { stackVec = nullptr; }
+        }
+    }
+    if (stackObj && !stackVec) {
+        // The native stack collection could not be obtained; do not degrade a
+        // >4-item card to four tiles or drop its hidden items.
+        w11perf::Add("card.fail.stackLookup", 1);
+        Log(L"[card] stack lookup failed key=%ls reason=not-vector", key.c_str());
+        syncScope.fail();
+        return;
     }
     bool hasUsableStack = stackVec != nullptr;
 
@@ -195,17 +296,20 @@ void SyncCardItems(wuxc::ItemsControl const& ic, std::wstring const& key,
     }
 
     bool changed = false;
+    bool stackChanged = false;
+    std::vector<wf::IInspectable> oldStack;
     if (plan.overflow && stackVec) {
         w11perf::Scope stackWriteScope("card.stackWrite");
-        bool stackChanged = false;
-        if (!RewriteVectorItems(stackVec, overflowObjs, stackChanged)) {
+        if (!SyncVectorItems(stackVec, overflowObjs, stackChanged, &oldStack)) {
             stackWriteScope.fail();
+            syncScope.fail();
             w11perf::Add("card.fail.stackWrite", 1);
-            // Fallback: keep the native stack object but leave its previous content.
-        } else if (stackChanged) {
-            w11perf::Add("card.stackChanged", 1);
+            return;
         }
-        if (stackChanged) changed = true;
+        if (stackChanged) {
+            w11perf::Add("card.stackChanged", 1);
+            changed = true;
+        }
     }
     std::vector<wf::IInspectable> target = topObjs;
     if (plan.overflow && stackObj) target.push_back(stackObj);
@@ -213,27 +317,27 @@ void SyncCardItems(wuxc::ItemsControl const& ic, std::wstring const& key,
     bool sameTop = false;
     {
         w11perf::Scope compareScope("card.topCompare");
-        sameTop = ov.Size() == (uint32_t)target.size();
-        if (sameTop) {
-            for (uint32_t i = 0; i < ov.Size(); i++) {
-                auto e = ov.GetAt(i);
-                if (!e || winrt::get_abi(e) != winrt::get_abi(target[i])) { sameTop = false; break; }
-            }
-        }
+        sameTop = SameVector(ov, target);
     }
     if (!sameTop) {
         w11perf::Scope writeScope("card.itemsWrite");
-        try {
-            ClearObservableVector(ov);
-            for (auto const& o : target) ov.Append(o);
-            changed = true;
-            w11perf::Add("card.topChanged", 1);
-        } catch (hresult_error const& e) {
+        bool topChanged = false;
+        if (!SyncVectorItems(ov, target, topChanged)) {
             writeScope.fail();
             syncScope.fail();
             w11perf::Add("card.fail.topWrite", 1);
-            Log(L"[card] sync failed key=%ls hresult 0x%08X", key.c_str(), (unsigned)e.code().value);
+            Log(L"[card] sync failed key=%ls (top-level update rolled back if possible)", key.c_str());
+            if (stackChanged && stackVec) {
+                bool dummy = false;
+                if (!SyncVectorItems(stackVec, oldStack, dummy)) {
+                    Log(L"[card] stack rollback failed key=%ls", key.c_str());
+                }
+            }
             return;
+        }
+        if (topChanged) {
+            changed = true;
+            w11perf::Add("card.topChanged", 1);
         }
     } else {
         w11perf::Add("card.unchanged", 1);

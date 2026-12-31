@@ -33,4 +33,7 @@ void SyncCardItems(winrt::Windows::UI::Xaml::Controls::ItemsControl const& ic,
 // Clears cached native overflow stack objects (called on runtime reset).
 void ResetCardSyncState();
 
+// Drops the cached native overflow stack object for a deleted category key.
+void ForgetCardSyncKey(std::wstring const& key);
+
 } // namespace w11ui

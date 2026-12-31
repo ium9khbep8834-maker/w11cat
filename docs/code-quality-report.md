@@ -260,3 +260,9 @@ watcher（`w11cat-watch.exe`）：`watch/w11cat_watch.cpp` + `sha256.h`、`injec
 - 可见稳态 60s 前后对比：`tick.total` 850.58→560.91ms（-34.0%，avg 3698→2428µs，P99 4519→3046µs），`visual.total` 786.28→499.32ms（-36.5%），`updateCard` avg 242.46→70.60µs（-70.9%），`updateCard.tree` 275.93→0ms（缓存命中 1617/1617，节点访问 79,120→0）；稳态仍无写入（`card.changed=0`、`itemsWrite=0`、`group.set=0`）。
 - 实机：卡片 4 槽/嵌套/overflow 显示一致；重命名 `ai`→`2ai` 在 100% 缓存命中下正确更新标签；宿主重建窗口出现 6 次 miss/invalid 后缓存自动重建，画面正常。
 - 构建：DLL 962560 字节 `4ba1b2e88e980dfbfc9067afa734260d0a7697422ad16fd8e22460bbfd2110c1`；watcher 439808 字节 `b88e0482c465a22ba35619ee425d2ea5401e168cb9defb590d262625670b4b7e`；测试 378/43/4/6/407/lifecycle PASS / `ALL_TESTS_PASSED`。细节见 [docs/audit-stage5.md](audit-stage5.md) 第二节。
+
+### 6.3 阶段 5.2：卡片同步异常恢复与生命周期修复
+
+- R1/R2/R3/R4：`ui/category_card_sync.cpp` 堆叠读取失败（异常或非向量）立即放弃本次更新并保留旧状态；堆叠对象无法访问不再把 >4 项退化；顶层 ItemsSource 与堆叠内部项改为增量 `SyncVectorItems`（ABI 比较、增删移动、异常增量回滚，不整体清空），顶层失败时回滚堆叠内容；`ForgetCardSyncKey` 在删除自定义分类时清理堆叠缓存。
+- 构建：DLL 966656 字节 `0d0a18f3bffdeeeca02d57938df023c6b8a101974b1763ad9a6835afc8cfed1c`；watcher 439808 字节 `ee67e8d3bb6ac88c524f5ad366df21e4815e49cbc4f4293df5c5928dd43f43b0`；测试 378/43/4/6/407/lifecycle PASS。
+- 实机移动 `DeepSeek Harness` 成功，`card.changed=2`、`card.unchanged=1428`、无 fail/异常；`card.itemsWrite` 从 1953µs/次 降至 avg 619µs、max 758µs。

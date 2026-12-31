@@ -276,3 +276,27 @@
 - 本次优化不处理 P2 VisualPass 全树遍历与 P3 重复 `BuildDesiredState`/卡片同步，后者保留为后续候选。
 - 图标路径（自定义图片/符号徽标）未在本轮实机配置中回归；缓存对 badge 采用同一弱引用+挂载校验与 `ApplyTpl` 失效逻辑，但移除/更换图标后的显示仍由阶段 5.3 功能回归覆盖。
 - `updateCard.tree` 在稳态为 0 是指缓存未失效；宿主重建瞬间仍会 miss 并执行原扫描路径（实测约 227µs/次，最多 6 次）。
+
+## 三、阶段 5.2：生命周期与稳定性修复
+
+### 3.1 卡片同步异常恢复与增量向量写入（R1/R2/R3/R4）
+
+修改 `src/w11cat/ui/category_card_sync.{h,cpp}` 与 `w11cat.cpp`：
+
+- **R1 堆叠读取失败不再使用部分序列**：`stackRead` 抛出异常 **或** `try_as<IVector<IInspectable>>()` 返回空时，标记失败、记录 `card.fail.stackRead` 并立即返回，不写缓存/不重写堆叠/不改顶层 ItemsSource，保留原有效卡片状态。
+- **R3 堆叠对象无法作为向量访问时不再降级**：`stackObj` 存在但 `try_as` 失败（含缓存堆叠）记录 `card.fail.stackLookup` 并返回，不再把 >4 项卡片退化为前 4 项或丢隐藏项。
+- **R2 顶层 ItemsSource 与堆叠内部项改为增量同步**：移除 `ClearObservableVector` 整体清空，新增 `SyncVectorItems`（先做 ABI 相等快速检查；不同则按 ABI 删除多余项、移动/插入缺失项、裁剪尾部；任何 WinRT 异常先尝试增量恢复旧内容，再返回失败并记录日志）。正常无变化时仍只做一次 ABI 比较，不产生写入。
+- **多集合一致性**：堆叠写入成功而顶层写入失败时，尝试把堆叠内容回滚到旧值（`card.stackChanged` 记录），避免“堆叠新内容 + 顶层旧槽位”的混合状态。
+- **R4 删除自定义分类清理缓存**：新增 `ForgetCardSyncKey(key)`，`ApplyPass` 删除自定义分组时移除对应堆叠缓存项并更新 `cache.stack` gauge（未改动重建复用语义，避免破坏 overflow 复用原生对象的要求）。
+
+验证：
+
+- 构建：DLL 966656 字节，SHA-256 `0d0a18f3bffdeeeca02d57938df023c6b8a101974b1763ad9a6835afc8cfed1c`；watcher 439808 字节，SHA-256 `ee67e8d3bb6ac88c524f5ad366df21e4815e49cbc4f4293df5c5928dd43f43b0`（内嵌哈希一致）。
+- 自动化：`UNIT_TESTS pass=378`、`SECURITY 43`、`WATCHER 4`、`BOOTSTRAP 6`、`INSTALL 407`、`LIFECYCLE PASS`、`ALL_TESTS_PASSED`（本修复为 WinRT 运行时路径，无离线纯逻辑新增，未新增单测）。
+- 实机（Win11 26300，临时包）：打开类别视图卡片 4 槽/嵌套/overflow 正常；右键将 `DeepSeek Harness` 从 `ai` 移到 `其他` 成功（`[cfg] AddApp`、`refresh custom group 'ai' -> 5 apps`、`card sync cat:0 desired=19`、`card sync custom:ai desired=5`）；期间并发/重建窗口 `card.sync` 1430 次仅 2 次实际变更（`card.changed=2`、`card.topChanged=2`、`card.stackChanged=2`、`card.unchanged=1428`），无 `card.fail.*` / 异常日志，画面紧凑无空白（`build/s5-52-after-move.png`，未提交）。
+- 附带实测：顶层 `card.itemsWrite` 由 5.0 移动场景的 1953µs/次 降至本次 2 次合计 1.24ms（avg 619µs、max 758µs），不再出现整表清空窗口。
+- 提交：`（阶段 5 最终提交清单统一填写实际 SHA）`。
+
+### 3.2 窗口事件重复注册与生命周期清理（R5）
+
+（待本子阶段完成后补充。）

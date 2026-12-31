@@ -1,0 +1,83 @@
+# 阶段 6 审计与验收报告：安装产品化、可信分发与工程收尾
+
+审计日期：2026-12-31  
+阶段 5 基线：`acc31bcd762544a8aebd127a2ca35a1e59d5e1e7`  
+审计环境：Windows 11 26H2 Build 26300 / StartMenu.dll 2610.22004.400.0 / Windows PowerShell 5.1 / curl 8.23.0 / 非管理员会话
+
+> 本文件随子阶段推进更新。第 1 节为阶段 6.0 只读审查结论（未修改任何生产逻辑）。
+
+## 1. 阶段 6.0 仓库与安装链路现状
+
+### 1.1 盘点结论
+
+| 项目 | 现状（阶段 5 结束 `acc31bc`） | 与阶段 6 目标的关系 |
+|---|---|---|
+| README 一键命令 | 单条 `powershell -NoProfile -ExecutionPolicy Bypass -Command "..."` 内联脚本 | 入口是内联脚本，没有独立 bootstrap；从 GitHub Release 下载 |
+| 第一段内容来源 | README 文本本身（内联） | 没有固定提交/固定哈希的 bootstrap 文件 |
+| 安装包下载 URL | `https://github.com/ium9khbep8834-maker/w11cat/releases/download/v1.0.1/...` | **依赖 GitHub Release 页面与资产，不符合阶段 6 目标** |
+| 版本固定 | URL 固定 `v1.0.1`；但版本号硬编码在 README、`tools/install.ps1`、`tools/make_release.ps1` | 无单一版本来源 |
+| 完整性校验 | `SHA256SUMS.txt` 与 ZIP 同源于同一 GitHub Release；内联脚本校验 ZIP SHA-256、ZIP 路径/大小限制，再执行固定路径 `w11cat-1.0.1\tools\install.ps1` | 同源哈希只能防损坏，**不能证明构建者真实性**；无签名清单；无 bootstrap 信任链 |
+| 浮动分支/代理 | 未使用 `master` ZIP、未使用第三方代理 | 符合要求；新方案继续保持固定版本、直连官方源 |
+| `dist/` | 旧 v1.0.1 二进制：DLL `56d30945…`（792576B）、watcher `b571cb1a…`（439808B） | 与阶段 5 正式构建不一致（DLL `c4a8caf0…`）；watcher 内嵌哈希不匹配 |
+| `release/release.json` | 本地构建/安装元数据（版本、提交、工具链、哈希、签名策略），不含 GitHub Release 发布逻辑 | 文件名保留，但需去除 Release 语义并统一版本/提交/产物 |
+| 构建脚本 | `tools/build_zig.ps1` 两阶段构建（DLL → `expected_dll_hash.h` → watcher），支持 `-UpdateDist`；`tools/make_release.ps1` 生成元数据与确定性 ZIP | 可独立构建，但未校验源码工作树干净性、未绑定 ZIP 到签名清单 |
+| 现有国内镜像 | **无**。仓库无镜像地址、无部署记录、无测试证据 | 不能编造；阶段 6.3 采用「镜像列表为空 + GitHub 固定版本备用」，镜像部署列为外部依赖 |
+| GitHub Release 自动化 | `ci/github-workflows/release.yml` 仅手动触发构建并上传 Actions artifact（未创建 Release），但未被 GitHub 识别（不在 `.github/workflows/`） | 阶段 6 删除该 Release 语义工作流，只保留 CI；不恢复自动 Release |
+| GitHub Actions | `.github/workflows/` 不存在，API `actions/workflows` 返回 0；`gh` 令牌 scope 为 `gist, read:org, repo`，缺 `workflow` | 需建立真实工作流并尝试推送；若权限仍阻断须如实记录 |
+| 本机发布校验 | `tools/verify_release.ps1` → `VERIFY_FAIL count=1`（watcher 内嵌 DLL 哈希 vs 旧 `dist/`） | 阶段 6.2 用同一次正式构建更新 `dist/` 后应 `VERIFY_OK` |
+
+### 1.2 安装入口调用链（阶段 6 改造前）
+
+```
+用户粘贴 README 命令（CMD 中的 powershell -Command 内联脚本）
+  └─ curl.exe 下载 GitHub Release v1.0.1/SHA256SUMS.txt
+       └─ 仅按 SHA-256 从同一 Release 读取 ZIP 期望哈希
+  └─ curl.exe 下载 GitHub Release v1.0.1/w11cat-1.0.1.zip
+       └─ 校验 ZIP SHA-256（与 SHA256SUMS 同源）
+       └─ 内联检查 ZIP 条目数/大小/路径穿越/符号链接
+       └─ 解压到 %TEMP%\w11cat-<guid>\extracted
+  └─ 固定路径执行 extracted\w11cat-1.0.1\tools\install.ps1
+       ├─ 读取包内 release/release.json、dist/SHA256SUMS.txt
+       ├─ 校验包内 DLL / watcher SHA-256、Authenticode 策略（当前未签名）
+       ├─ 计划任务所有权检查 → 停止已确认归属的 watcher → 事务恢复
+       ├─ Invoke-W11CatFileDeploy（Preparing→…→Committed，失败回滚）
+       ├─ 注册计划任务/启动项 → 启动 watcher → 确认注入
+       └─ 输出安装结果与卸载命令
+```
+
+信任边界问题：
+
+1. 内联脚本、ZIP、`SHA256SUMS.txt` 均从同一 GitHub Release 获取；能替换 Release 资产的一方可以同时替换哈希，因此**不构成独立真实性验证**。
+2. 内联脚本没有独立固定版本/哈希，用户无法核对最先执行的代码。
+3. 无签名清单，无独立公钥验证，无明确密钥标识。
+
+### 1.3 阶段 6.0 不符合项清单
+
+| 编号 | 不符合项 | 处理子阶段 |
+|---|---|---|
+| A1 | 一键安装依赖 GitHub Release 资产 | 6.1 / 6.3 |
+| A2 | 无独立 bootstrap 与固定哈希/提交 | 6.1 |
+| A3 | 无离线私钥签名清单与内置公钥验证；ZIP 与哈希同源 | 6.1 |
+| A4 | 版本号散落 README / install.ps1 / make_release.ps1 | 6.2 |
+| A5 | `release.json` 含 `releaseTag` Release 语义，`sourceCommit` 为旧提交 | 6.2 |
+| A6 | `dist/` 为旧二进制，与 HEAD 构建、`expected_dll_hash.h` 不一致；`verify_release.ps1` 失败 1 项 | 6.2 |
+| A7 | 无真实国内镜像；无多源失败切换框架 | 6.3 |
+| A8 | 无 `.github/workflows/` 真实 Actions；`ci/github-workflows/release.yml` 带 Release 语义 | 6.4 |
+| A9 | README 仍描述 GitHub Release 安装/校验路径，未覆盖升级、降级、卸载保留策略与故障排查 | 6.5 |
+| A10 | 安装器无降级保护；安装输出未展示下载源/版本来源 | 6.3 |
+| A11 | 旧 `ci/github-workflows/README.md` 引导把 release.yml 放进 `.github/workflows` | 6.4 |
+
+### 1.4 最小修改方案（阶段 6 实施路线）
+
+- **6.1 可信链**：新增 `VERSION` 单一版本来源；'离线私钥 RSA-2048（PKCS#1 v1.5 + SHA-256）签名的发布清单 `release-manifest.json/.sig`；模板生成式 `dist/bootstrap.ps1`（内置公钥、keyId、期望版本与源码提交、默认源列表，先验签再校验 ZIP 大小/SHA-256，再安全解压并执行固定路径 `tools/install.ps1`）；私钥仅保存在仓库外维护者目录，公钥公开于 `release/public-key.xml`。
+- **6.2 元数据与 dist**：`build_zig.ps1`/`make_release.ps1` 读取 `VERSION`、校验工作树干净、更新 `dist/` 二进制、`SHA256SUMS.txt`、ZIP、`release.json`、签名清单与 `dist/bootstrap.ps1`；`verify_release.ps1` 扩展为全链校验并恢复通过。
+- **6.3 多源与体验**：bootstrap 按「已配置国内镜像 → GitHub 固定 tag/提交备用」顺序下载；单源有限重试；镜像列表当前为空并在 README/报告中如实说明；安装器增加降级默认阻断、来源/版本/日志/注入结果输出。
+- **6.4 CI**：`.github/workflows/ci.yml` 仅构建+测试+校验哈希/清单，不创建 Release/tag；若令牌 `workflow` scope 仍缺失则记录实际错误与替代启用步骤，不伪造 Actions 结果。
+- **6.5 文档**：README 改为普通用户视角（安装、使用、升级、卸载、配置保留策略、日志、故障恢复），内部审计放 `docs/`。
+- **6.6 验收**：全套测试、正式构建、真实一键安装/升级/卸载/重装、开始菜单回归、远端与标签核验。
+
+### 1.5 阶段 6.0 结论
+
+- 只完成盘点与方案，不修改生产逻辑。
+- 国内镜像当前**未部署**；后续实现只提供多源框架与 GitHub 固定版本备用，不虚构镜像地址。
+- 当前 GitHub Release 资产仅作为历史版本存在，新安装链路不再依赖；不删除历史 Release，也不新增 Release。

@@ -217,6 +217,8 @@ try {
 
 $zipSha = Get-FileSha256Hex -Path $zipPath
 $zipSize = (Get-Item -LiteralPath $zipPath).Length
+$distZipPath = Join-Path $dist ("$stageRootName.zip")
+Copy-Item -LiteralPath $zipPath -Destination $distZipPath -Force
 
 # ---- signed release manifest (TLS-independent authenticity anchor) ----
 if ($Final -and $SkipSign) { throw 'formal build requires a signed manifest (-SkipSign is not allowed with -Final)' }
@@ -255,7 +257,10 @@ if (-not $SkipSign) {
     $probs = @(Get-W11CatManifestProblems -Manifest $mObj -ExpectedVersion $Version -ExpectedSourceCommit $SourceCommit -ExpectedKeyId $KeyId)
     if ($probs.Count -gt 0) { throw ('manifest self-check failed: ' + ($probs -join '; ')) }
 }
-Copy-Item -LiteralPath $zipPath -Destination (Join-Path $OutDir $stageRootName.zip) -Force
+$finalZip = Join-Path $OutDir ("$stageRootName.zip")
+if ([System.IO.Path]::GetFullPath($zipPath) -ne [System.IO.Path]::GetFullPath($finalZip)) {
+    Copy-Item -LiteralPath $zipPath -Destination $finalZip -Force
+}
 Copy-Item -LiteralPath $manifestPath -Destination (Join-Path $OutDir 'release-manifest.json') -Force
 if (Test-Path -LiteralPath $sigPath) { Copy-Item -LiteralPath $sigPath -Destination (Join-Path $OutDir 'release-manifest.sig') -Force }
 Copy-Item -LiteralPath (Join-Path $dist 'SHA256SUMS.txt') -Destination (Join-Path $OutDir 'SHA256SUMS.txt') -Force

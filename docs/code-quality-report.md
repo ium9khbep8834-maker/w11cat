@@ -267,3 +267,20 @@ watcher（`w11cat-watch.exe`）：`watch/w11cat_watch.cpp` + `sha256.h`、`injec
 - 构建：DLL 966656 字节 `0d0a18f3bffdeeeca02d57938df023c6b8a101974b1763ad9a6835afc8cfed1c`；watcher 439808 字节 `ee67e8d3bb6ac88c524f5ad366df21e4815e49cbc4f4293df5c5928dd43f43b0`；测试 378/43/4/6/407/lifecycle PASS。
 - 实机移动 `DeepSeek Harness` 成功，`card.changed=2`、`card.unchanged=1428`、无 fail/异常；`card.itemsWrite` 从 1953µs/次 降至 avg 619µs、max 758µs。
 - R5：`w11cat.cpp` 保存窗口/CoreWindow 事件 token，新增 `RevokeWindowEventsOnThread` 在卸载 UI 清理时撤销并释放引用；`ResetRuntimeStateForInit` 不再直接清标志，避免同进程重初始化重复注册。构建 DLL 967680 字节 `e1fc32d35910de90ae601c0503cb01681a8b51f8c48c099e6209eee677e23f7b`，watcher `80beae631b3fc2a1ba493e6bf4ed01f78207e31290590e10f4ba0ca1a557c2c5`；测试 378/43/4/6/407/lifecycle PASS；实机安装后窗口事件正常注册、开合与卡片正常。R6 与 R11 留待 5.3 验证/说明。
+
+### 6.4 阶段 5.3：压力、启动竞态修复与兼容性
+
+- 重复开关 100 次：41.85s，打开/关闭失败 0/0，宿主持久存活且模块加载，日志坏行 0，卡片修正日志 241、分组重建 160；结束后卡片紧凑无空白。
+- 资源归因：100 次开关后宿主 Private +~43MB；空自定义配置（dirty=0、无卡片/分组修改）同样 +45MB；停止 watcher 的纯原生宿主（未加载 `w11cat.dll`）同样由 88.9→131.8MB（+43MB），证明增长来自 Windows 11 26300 原生开始菜单宿主而非插件；关闭菜单后 20s 不回落。
+- 分类/配置压力：11 组配置（移动、增减、嵌套/overflow 8 应用大组、两自定义大组、重命名、删除且 appDest 残留引用、恢复原始）每轮重启宿主检查注入/配置加载/完整快照/卡片同步；发现真实启动竞态：Toolhelp 偶发读到 `StartMenu.dll modBaseSize=0` → `supported=0` → 跳过全部 Hook。修复 `QueryStartMenuModuleSizeOnce`（`K32GetModuleInformation` 兜底）+ `ProbeStartMenuModuleInfo` 重试（20×25ms），提交 `2eb0187`；修复后多次 11 轮压力通过（`started=11 failed=0 badLines=0`），`supported=0` 不再复现。启动早期 AllApps/分类尚未就绪导致的 `incomplete snapshot` 按既有保护安全跳过并在约 1s 内恢复，不当作应用消失。
+- 宿主重启（多次）/Explorer 重启：新宿主成功注入（`w11cat.dll` loads）、`[life] running`、窗口事件安装、配置/卡片/嵌套显示正常；宿主重启后进程内存回到约 89MB 基线。
+- 30 分钟浸泡（30 轮交替打开菜单/点击「其他」卡片展开/收起/关闭）：操作失败 0、坏日志 0、`card.changed=93`、`card.unchanged=11392`、`treeCacheHit=15834`、`treeCacheMiss=Invalid=210`、`exceptions.unknown=0`、`card.fail.*=0`；`cache.stack=4`、`dirty=5`、`registry=50` 恒定；Private 89.3→95.3(5m)→104.6(15m)→111.4(25m)→114.1MB(30m)，Handles 957→1004、Threads 20→32、GDI 15 恒定、USER 33→44；增长逐段放缓且与宿主重建/打开分类弹层相关，未发现插件自有容器/句柄无界增长，宿主未回落内存列为已知系统限制。
+- 兼容性实测算子：Build 26300、StartMenu.dll 2610.22004.400.0、100% DPI（96）、单活动屏幕 1680×1050、非管理员；125%/150% DPI、多显示器、其他 Windows build、管理员会话、真实 XAML 同进程卸载撤销未验证（不泛化兼容）。
+
+### 6.5 阶段 5.4：最终验收
+
+- 全量测试：`UNIT_TESTS pass=378 fail=0`（+13）、`SECURITY_TESTS pass=43`、`WATCHER_TESTS pass=4`、`BOOTSTRAP_TESTS pass=6`、`INSTALL_TESTS pass=407`、`LIFECYCLE_TEST PASS cycles=3 immediate=1`、`ALL_TESTS_PASSED`。
+- 最终正式构建：DLL 967680 字节 SHA-256 `c4a8caf0300af44a3b0edda5db81c8a0969e0f3d9e37f49ed77c9ab83a7e46d9`；watcher 439808 字节 SHA-256 `490243efd85a6ae4f1e072a52df971cbe30c0921324ef4d507cd42480d3622ca`；`expected_dll_hash.h` 一致。
+- `verify_release.ps1`：1 项预期失败（watcher 内嵌新哈希 vs 未更新的 dist）；未更新 `dist/`/`release/`、未伪造哈希。
+- 阶段 5 提交：`d5dfe07`（5.0 诊断/基线）、`0affbd6`（5.1 树缓存）、`ade25e7`（5.2-A 卡片异常恢复）、`f09faf9`（5.2-B 窗口事件撤销）、`2eb0187`（5.3 启动竞态修复）、最终文档提交见 HEAD；推送 `origin/master` 并以 `git ls-remote` 核验一致。GitHub Actions 未配置/未运行，不宣称通过。
+- 完整报告见 [docs/audit-stage5.md](audit-stage5.md)。

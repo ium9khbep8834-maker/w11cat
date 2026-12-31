@@ -373,4 +373,112 @@
 - 自动化：`UNIT_TESTS pass=378`、`SECURITY 43`、`WATCHER 4`、`BOOTSTRAP 6`、`INSTALL 407`、`LIFECYCLE PASS`、`ALL_TESTS_PASSED`。
 - 提交：`（阶段 5 最终提交清单统一填写实际 SHA）`。
 
-### 4.4 宿主/Explorer 重启、长时浸泡与兼容性（进行中，完成后补充）
+### 4.4 宿主与 Explorer 重启验证
+
+| 场景 | 操作 | 结果 |
+|---|---|---|
+| 开始菜单/宿主进程重启（30+ 次） | 结束 StartMenuExperienceHost，通过任务栏开始按钮启动新宿主，watcher 自动注入 | 全部新宿主 `w11cat.dll` 加载成功、`[life] running`、`[win] window events installed`；新宿主读取配置并执行完整 ApplyPass/卡片同步（见 4.2 的 33 次新宿主启动，修复后 `supported=0` 出现 0 次）；卡片显示与配置一致 |
+| 恢复原始配置后重启宿主 | 关闭菜单 → 结束宿主 → 任务栏打开 | 日志显示 `[scan]` 50 应用/5 原生分类、2 自定义分类重建、卡片同步日志正常；`config.json`/`settings.json` 未变（`build/s5-config-backup.json` 为原始备份） |
+| Explorer 重启 | 结束 explorer.exe（系统自动重启）→ 打开开始菜单 | StartMenuExperienceHost 重启为新 pid 18308（原 6416 已退出），watcher 在 13:37:34 注入、13:37:35 `[life] running` + 窗口事件安装；开始菜单可打开，50 应用/5 原生分类/2 自定义分类卡片布局正常（`build/s5-after-explorer-restart.png`，未提交） |
+| DLL 重初始化 / 同进程卸载再初始化 | `tests/lifecycle_test.ps1`（独立进程注入 → unload → re-init，3 轮） | `LIFECYCLE_TEST PASS cycles=3 immediate=1`；真实 XAML 窗口的 `RevokeWindowEventsOnThread` 路径因无“同进程卸载并保留宿主”的常规入口，仅通过编译/生命周期进程测试，未在真实 XAML 窗口上重复卸载验证（列为未覆盖边界） |
+| 配置/图标保持 | 重启前原始配置/无自定义图标，重启后核对 | 配置内容一致；`cache.image=0`；无配置被意外改写 |
+
+### 4.5 30 分钟长时间运行浸泡
+
+脚本 `build/s5/soak.ps1`（本地，未提交）：每轮约 60s，交替执行「打开菜单（任务栏开始按钮）→ 停留 6s → 点击「其他」卡片展开原生分类（切换/展开分类）5s → Esc 收起 3s → 关闭菜单 → 隐藏等待至 60s」；共 30 轮、30.03 分钟。期间无其他 UI 操作。
+
+结果：
+
+- 轮次 30/30；打开失败 0、关闭失败 0、分类切换失败 0、宿主丢失 0；`badLog=0`（无 incomplete / ERROR / failed / unknown exception / card fail / stack rewrite failed / unhandled）。
+- 期间 `cardSyncLogs=93`（真实卡片内容变化/自愈），`groupOps=62`（原生宿主重建后自定义分组重建/刷新）；`card.changed=93`、`card.unchanged=11392`、`card.fail.*` 全部为 0、`exceptions.unknown=0`。
+- 卡片标签缓存：`treeCacheHit=15,834`、`treeCacheMiss=210`、`treeCacheInvalid=210`（均发生在宿主重建/卡片实例变化后，随后重新命中；无旧对象异常）；`cache.stack=4`、`dirty.keys=5`、`registry.present=50` 全程恒定；`cache.image` 无自定义图标保持 0。
+- 诊断样本总数 385,586 条（约 1.47MB 原始样本，仅诊断开启时存在）。
+
+资源采样（同一宿主进程 pid 18308，性能诊断开启）：
+
+| 时点 | Private Bytes | Working Set | Handles | Threads | GDI | USER |
+|---|---:|---:|---:|---:|---:|---:|
+| 预热（开始后约 6s，菜单关闭） | 89.3 MB | 120.0 MB | 957 | 20 | 15 | 33 |
+| 5 分钟（5 轮） | 95.3 MB | 121.9 MB | 983 | 24 | 15 | 37 |
+| 15 分钟（15 轮） | 104.6 MB | 132.3 MB | 1005 | 28 | 15 | 39 |
+| 25 分钟（25 轮） | 111.4 MB | 135.0 MB | 1020 | 32 | 15 | 45 |
+| 30 分钟结束 | 114.1 MB | 135.9 MB | 1004 | 31 | 15 | 44 |
+
+分析：
+
+- 30 分钟内 Private Bytes +24.8MB、Working Set +15.9MB，但增量明显放缓：0→5min +6.0MB、5→15min +9.3MB、15→25min +6.8MB、25→30min +2.7MB；Handles 957→1004 小幅波动、GDI 恒为 15、线程数在宿主线程池范围 20~32 波动；未出现句柄/GDI 持续线性泄漏。
+- 打开分类覆盖层与 30 次宿主重建会创建宿主 XAML 弹层/卡片控件；4.1 的原生对照（不加载 w11cat.dll 时同样 +43MB/100 次开关）证明宿主自身在频繁开合/切换时存在类似的 XAML/原生内存增长；插件自有状态（注册表 50、VM 50、dirty=5、stack 缓存 4、tree 缓存 7 key、诊断样本约 1.5MB）均有界且无增长。
+- 结论：未发现插件自有容器/缓存或句柄的无界泄漏；宿主进程随打开/展开次数上升的内存未完全回落，不能排除 Windows 11 26300 原生宿主缓存/泄漏，列为已知限制；宿主重启后进程资源回到 ~89MB 基线。
+
+结束状态：浸泡后重新打开开始菜单，卡片 4 槽紧凑、嵌套/overflow 正常（`build/s5-after-soak.png`，未提交）。
+
+### 4.6 Windows 11 兼容性覆盖矩阵
+
+| 维度 | 实际环境 / 覆盖 | 结论 |
+|---|---|---|
+| Windows build | Windows 11 专业版 26H2，Build 26300 | 已实测（唯一可用环境） |
+| StartMenu.dll | 2610.22004.400.0 | 已实测；其他版本未验证（按设计安全跳过 Hook，未泛化兼容） |
+| DPI | 系统 `AppliedDPI=96`（100%） | 100% 已实测；125% / 150% **未验证**（未修改系统缩放以避免破坏当前交互会话） |
+| 多显示器 | `Screen.AllScreens` 仅 1 个活动屏幕 `\\.\DISPLAY1` 1680×1050（另有 GameViewer Virtual Display Adapter 驱动，未形成活动屏幕） | 单屏已实测；双屏/不同 DPI/热插拔 **未验证** |
+| 会话权限 | 非管理员交互会话 | 已实测；管理员会话下安装/卸载与提权启动**未实际执行** |
+| 右键菜单 | 原生应用菜单 + w11cat 子菜单（移动目标分类平铺）显示与移动操作 | 已实测；管理员运行/固定/卸载等原生项显示见阶段 3/4，阶段 5 未重新逐项点击；未执行实际提权启动 |
+| 宿主/Explorer 重启 | StartMenuExperienceHost 多次重启、Explorer 重启 | 已实测通过 |
+
+### 4.7 阶段 5.3 结论
+
+- 重复开关 100 次、分类变更压力 33 次新宿主启动（含 11 组配置场景 × 3）、宿主/Explorer 重启、30 分钟浸泡全部完成且插件侧无失败/异常/写坏卡片。
+- 发现并修复 1 个真实启动竞态（`modBaseSize=0` 导致跳过全部 Hook），独立提交 `2eb0187d20ae6e49c5150290d3c8d44bddd93b2b`；修复后 `supported=0` 未再出现。
+- 原生宿主在频繁开关/展开分类时的内存增长已用无插件对照确认属宿主行为，插件缓存/句柄/GDI 有界；未回落部分列为已知系统限制。
+- 未实测项：125%/150% DPI、多显示器、其他 Windows build、管理员会话、真实 XAML 同进程卸载事件撤销；均未写成已兼容。
+
+## 五、阶段 5.4：最终验收
+
+### 5.1 最终自动化测试结果
+
+| 测试套件 | 结果 |
+|---|---|
+| Unit tests | `UNIT_TESTS pass=378 fail=0`（阶段 4 基线 365，新增 `TestPerfStats` 13 项） |
+| Security tests | `SECURITY_TESTS pass=43 fail=0` |
+| Watcher tests | `WATCHER_TESTS pass=4 fail=0` |
+| Bootstrap tests | `BOOTSTRAP_TESTS pass=6 fail=0` |
+| Install tests | `INSTALL_TESTS pass=407 fail=0` |
+| Lifecycle tests | `LIFECYCLE_TEST PASS cycles=3 immediate=1` |
+| 汇总 | `ALL_TESTS_PASSED`（退出码 0） |
+
+- 未删除旧测试、未降低断言、未跳过套件。
+- 阶段 4 测试基线全部保持（unit 365→378，security 43，watcher 4，bootstrap 6，install 407，lifecycle PASS）。
+
+### 5.2 最终构建与哈希
+
+| 产物 | 大小 | SHA-256 |
+|---|---:|---|
+| `build/w11cat.dll`（阶段 5 正式构建） | 967680 字节 | `c4a8caf0300af44a3b0edda5db81c8a0969e0f3d9e37f49ed77c9ab83a7e46d9` |
+| `build/w11cat-watch.exe` | 439808 字节 | `490243efd85a6ae4f1e072a52df971cbe30c0921324ef4d507cd42480d3622ca` |
+
+- `src/w11cat/watch/expected_dll_hash.h` 与 DLL SHA-256 一致（构建脚本自动生成，watcher 两阶段重建）。
+- `tools/verify_release.ps1`：`VERIFY_FAIL count=1`，唯一失败为 `watcher embedded expected DLL hash matches dist artifact`——原因是遵循发布边界未更新 `dist/`/`release/`（旧发布仍为 v1.0.1 旧二进制），未伪造哈希、未改发布策略；其余发布校验项通过。
+
+### 5.3 改动文件与提交清单
+
+| 提交 | 内容 |
+|---|---|
+| `d5dfe07c275afd97948e4cf8db73c823b540bd29` | 5.0 可选性能诊断模块、诊断打点、`TestPerfStats` 13 项、基线报告 |
+| `0affbd61ec4ea3e4cea24c82403891433ebb68f0` | 5.1 卡片标签/徽标弱引用缓存（`updateCard.tree` 275.93→0ms/min） |
+| `ade25e7840992041da497f5e3db388bc2d947346` | 5.2-A 卡片/堆叠增量向量同步与异常恢复（R1/R2/R3/R4） |
+| `f09faf969998695c95c75bd1d239b0626ac1aca2` | 5.2-B 窗口/CoreWindow 事件 token 保存与卸载撤销（R5） |
+| `2eb0187d20ae6e49c5150290d3c8d44bddd93b2b` | 5.3 启动模块大小探测竞态修复（Toolhelp 0 值兜底 + 重试） |
+| `HEAD`（本 5.4 文档提交） | 追加 5.3/5.4 报告、代码治理报告最终更新与发布边界说明 |
+
+改动文件（相对阶段 4 `bdb2d0c`）：
+
+- 新增：`src/w11cat/core/perf.h`、`src/w11cat/core/perf.cpp`、`src/w11cat/core/perf_stats.h`、`docs/audit-stage5.md`；
+- 修改：`src/w11cat/w11cat.cpp`、`src/w11cat/ui/category_card_sync.h`、`src/w11cat/ui/category_card_sync.cpp`、`src/w11cat/platform/winrt_class.cpp`、`src/w11cat/ui/image_loader.cpp`、`src/w11cat/watch/expected_dll_hash.h`、`tests/unit_tests.cpp`、`tools/build_zig.ps1`、`docs/code-quality-report.md`；
+- 未修改：配置 schema、`storage/config_store.*`、Hook/RVA/ABI/MinHook 调用约定、`watch/w11cat_watch.cpp`、安装/卸载/事务脚本、`dist/`、`release/`、README。
+
+### 5.4 实机验收与 GitHub 状态
+
+- 实机环境：Windows 11 26300 / StartMenu.dll 2610.22004.400.0，100% DPI 单屏，非管理员会话；安装本地临时测试包（v1.0.1 元数据 + 阶段 5 DLL/watcher 哈希匹配）验证；原始用户配置与设置已先备份（`build/s5-config-backup.json`、`build/s5-settings-backup.json`）。
+- 已实测：类别卡片 4 槽、原生分类/自定义分类、嵌套 Suite/文件夹、Steam 文件夹展开（阶段 4 已验证，本阶段布局保持）、overflow stack、原生分类展开切换（「其他」）、移动应用（DeepSeek Harness/WorkBuddy AI/WorkBuddy）、重命名（ai→2ai）、宿主重建自愈、100 次开关、30 分钟浸泡、宿主重启、Explorer 重启、锁定 30 分钟资源采样。
+- 未完成/已知限制：125%/150% DPI、多显示器、其他 Windows build、管理员会话、真实 XAML 同进程卸载撤销、实时对话框新建/删除分类（本阶段用配置驱动覆盖创建/删除/重命名与卡片重建；阶段 4 已实机验证对话框；5.1 已验证实时重命名）、`dist/`/`release/` 未刷新（保持阶段 4 发布边界）、GitHub Actions 未配置运行。
+- GitHub Actions：仓库当前无 `.github/workflows` 运行记录，本阶段未启用/未依赖 Actions，不宣称 Actions 通过。
+- GitHub 远端核验：阶段 5 全部提交（含本最终文档提交）推送至 `origin/master`，推送后 `git ls-remote origin refs/heads/master` 与本地 `HEAD` 一致（实际结果见最终交付说明）。

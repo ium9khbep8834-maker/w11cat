@@ -35,7 +35,7 @@
 按 `Win + R`，输入 `cmd` 回车，然后复制下面整行粘贴到命令提示符回车（全程无需输入）：
 
 ```bat
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';$bootUrl='https://raw.githubusercontent.com/ium9khbep8834-maker/w11cat/v1.1.0/dist/bootstrap.ps1';$bootSha='5ca556d28a489d7ca23dd3ecc8789573316e0c05917e980801eea700f1ce869e';$tmp=Join-Path ([IO.Path]::GetTempPath()) ('w11cat-boot-'+[Guid]::NewGuid().ToString('N'));New-Item -ItemType Directory -Force -Path $tmp|Out-Null;try{$b=Join-Path $tmp 'bootstrap.ps1';curl.exe -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 45 -o $b $bootUrl;if($LASTEXITCODE -ne 0){throw '无法下载安装引导脚本 bootstrap.ps1'};$h=(Get-FileHash -LiteralPath $b -Algorithm SHA256).Hash.ToLowerInvariant();if($h -ne $bootSha){throw ('引导脚本 SHA-256 校验失败：期望 '+$bootSha+' 实际 '+$h)};Write-Host ('安装引导 SHA-256 校验通过：'+$h);& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $b;$code=$LASTEXITCODE}finally{Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue};if($code -ne 0){exit $code}"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';$bootUrl='https://raw.githubusercontent.com/ium9khbep8834-maker/w11cat/v1.1.0/dist/bootstrap.ps1';$bootApi='https://api.github.com/repos/ium9khbep8834-maker/w11cat/contents/dist/bootstrap.ps1?ref=v1.1.0';$bootSha='eb5d054c0b5a4e2ee1858da3d8a4177f9d0549ce87708eee9bed8cf0429169ab';$tmp=Join-Path ([IO.Path]::GetTempPath()) ('w11cat-boot-'+[Guid]::NewGuid().ToString('N'));New-Item -ItemType Directory -Force -Path $tmp|Out-Null;try{$b=Join-Path $tmp 'bootstrap.ps1';curl.exe -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 45 -o $b $bootUrl;if($LASTEXITCODE -ne 0){curl.exe -fsSL --proto '=https' --proto-redir '=https' -H 'Accept: application/vnd.github.raw' -H 'User-Agent: w11cat-installer' --connect-timeout 10 --max-time 45 -o $b $bootApi};if($LASTEXITCODE -ne 0){throw '无法下载安装引导脚本 bootstrap.ps1'};$h=(Get-FileHash -LiteralPath $b -Algorithm SHA256).Hash.ToLowerInvariant();if($h -ne $bootSha){throw ('引导脚本 SHA-256 校验失败：期望 '+$bootSha+' 实际 '+$h)};Write-Host ('安装引导 SHA-256 校验通过：'+$h);& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $b;$code=$LASTEXITCODE}finally{Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue};if($code -ne 0){exit $code}"
 ```
 
 如果当前在 PowerShell 窗口里，先输入 `cmd` 回车，再粘贴上面的命令。
@@ -43,7 +43,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='
 ### 安装过程会做什么
 
 1. 下载固定版本 `v1.1.0` 的 `bootstrap.ps1`，并核对它的完整 SHA-256（与上面命令中的值一致才运行）。
-2. `bootstrap.ps1` 依次尝试下载源（**已配置的国内镜像优先，当前国内镜像尚未上线，使用官方 GitHub 固定版本作为备用源**），下载 `release-manifest.json` 与签名文件。
+2. `bootstrap.ps1` 依次尝试下载源（**已配置的国内镜像优先，当前国内镜像尚未上线；GitHub 固定版本 raw 为主备用源，raw 不可达时再尝试 GitHub 官方 Contents API**），下载 `release-manifest.json` 与签名文件。
 3. 用内置公钥验证发布清单签名（RSA-2048 / SHA-256），并核对版本 `1.1.0` 与固定源码提交。
 4. 校验安装包 ZIP 的大小和 SHA-256，通过安全检查后解压，再核对包内 DLL、注入器与清单元数据。
 5. 只执行固定路径 `w11cat-1.1.0\tools\install.ps1`，安装到 `%LOCALAPPDATA%\w11cat`；部署失败会自动回滚。

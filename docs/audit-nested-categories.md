@@ -168,3 +168,45 @@ constexpr int kCurrentConfigVersion = 2;
 - 单元：树创建/子分类/多层/重命名/移动/应用添加移除跨层移动/删除提升/递归删除/同名/重复 ID/无效父/自环/深层 1/2/5/10/50/100 层/超深拒绝/序列化往返/迁移 v1/v2→v3/失败回滚/随机树操作不变量。
 - 原生/集成：只根级 visible、隐藏组维持观测、嵌套应用不被 prune、移回根恢复卡片、删除/移动后无残留旧卡片、卡片槽位与 Suite/overflow 回归。
 - 实机：根创建、分类内创建子分类、多层添加/管理应用、跨层移动应用与分类、重命名、提升/递归删除、宿主/Explorer 重启、100 次开关、原有 Steam 嵌套与右键原生菜单回归。
+
+## 7. 阶段 C–F 实现与实机验证结果
+
+### 7.1 已实现（对应提交）
+
+- **阶段 C** `787d6f0`：`model/category_tree.*` 纯树模型；`CustomCategory::parent` + `Config::appOrder`；schema v3；v1/v2 迁移与一次性 `.v<old>.bak` 备份；树环/孤儿/超深/重复修复；读写校验。
+- **阶段 D/E** `29870fc`：w11cat 分类管理面板（内容见下）；只把根级自定义分类作为原生可见卡片，嵌套节点以隐藏原生 `AllAppsGroupViewModel` 保留应用 VM 观测；`ApplyPass` 支持根/隐藏组创建、提升与隐藏；`ListCategories`/移动菜单改用带路径的目标列表并新增"恢复到系统原分类（根）"。
+- **阶段 E/F 修复** `e090a4a`：修复隐藏组迭代器在"提升为根"路径中误复用下一节点的严重缺陷（曾导致自定义卡片空白和应用被 prune）；`NormalizeCategoryTree` 清理指向缺失节点的 `appDest`；重命名/删除/移动菜单入口与日志完善。
+
+### 7.2 分类管理面板功能（真实开始菜单内原生 ContentDialog）
+
+入口：根卡片右键「管理此分类（子分类 / 应用）…」；空白区域右键「分类管理（子分类 / 应用）…」。
+
+- 路径栏：`当前位置：全部 › A › B › …`，支持「返回上一级」「回到根目录」。
+- 根视图：列出原生分类与根级自定义分类（显示子分类数/应用数），可创建根级分类。
+- 当前分类：
+  - 重命名、图标（路径 + 符号）、同级上移/下移；
+  - 自定义分类：移动到任意合法父级（排除自身与后代）、删除（两步确认；默认提升子分类/应用，勾选递归删除整棵子树并恢复应用）；
+  - 子分类列表：点击进入；内联输入框「新建子分类」（父级固定为当前分类，同名自动加序号）；创建后立即出现在列表且重启保持；
+  - 本分类应用：按顺序列出，↑/↓ 调整顺序，移出；「添加应用」ComboBox + 按钮；「移动应用」选择本分类应用 + 目标分类（完整路径）或「恢复到系统原分类（根）」。
+- 原生根卡片、卡片 4 槽/Suite/文件夹/overflow 保持不变；嵌套分类不出现在根网格（不会误建根卡片）。
+
+### 7.3 实机验证（Win11 26300 / StartMenu.dll 2610.22004.400.0 / 非管理员 / 100% DPI）
+
+测试配置：既有根分类 `ai`、`娱乐`；在 `ai` 内创建 `SubAI`，在 `SubAI` 内创建 `Sub2`，在 `SubAI` 内添加应用 `Excel`。日志与截图证据（`build/s7-*.png`，未入库）确认：
+
+1. **分类内创建子分类**：在 `ai` 管理面板输入 `SubAI` 点击新建子分类 → 日志 `[cfg] CreateCustom 'SubAI' id=... parent=custom:<ai>`、`[apply] created hidden custom group 'SubAI' ... apps=0`；根卡片数量不变；面板路径更新为 `全部 › ai`，子分类列表出现 `SubAI（子分类 0 · 应用 0）`。
+2. **进入子分类与再嵌套**：进入 `SubAI` 后创建 `Sub2` → `parent=custom:<SubAI>`、隐藏组创建；面包屑 `全部 › ai › SubAI`，子分类列表显示 `Sub2`。
+3. **嵌套分类内添加/管理应用**：在 `SubAI` 面板选择 `Excel` 点击「添加到此分类」→ 配置 `SubAI.apps=["Excel"]`、`appDest.Excel="custom:<SubAI>"`；日志 `native cat=13 '高效工作' apps 9 -> 8`、`refresh custom group 'SubAI' -> 1 apps`、`[card] sync key=cat:13 ... desired=8`；根 `ai` 卡片仍正常显示 6 个应用（隐藏子分类不占槽位），`SubAI` 面板「本分类应用 (1) Excel」。
+4. **隐藏应用观测**：移动后状态 `apps=50` 保持，未发生应用被 prune；`CoreWindow` 隐藏/重新打开后依然 50。
+5. **宿主重启/Explorer 重启**：新宿主 `created visible custom group 'ai' apps=6`、`created visible custom group '娱乐' apps=1`、`created hidden custom group 'SubAI' apps=1`、`created hidden custom group 'Sub2' apps=0`，`apps=50` 保持；卡片正常显示、无空白（`build/s7-after-fix.png`）。
+6. **分类跨层移动**：在 `SubAI` 面板保持父级目标「全部（根目录）」点击「移动分类到此」→ 日志 `created visible custom group 'SubAI' ... apps=1`，配置 `SubAI.parent=""`，`Sub2.parent` 仍为 `custom:<SubAI>`、`Excel` 归属仍为 `SubAI`；子树与应用保留；根视图中出现 `SubAI` 卡片。
+7. **删除提升**：在 `SubAI` 面板点击「删除当前分类…」→ 出现确认条，点击「确认删除」→ 日志 `[cfg] DeleteCustom ... recursive=0 promoted children=1 appsMoved=1`；`SubAI` 删除，`Sub2.parent=""` 提升为根级自定义分类，`Excel` 从自定义归属移除并恢复到系统原分类（`native cat=13 apps 8 -> 9`、`appDest` 无 Excel）；`Sub2` 保留；根视图卡片与配置一致。
+8. **按钮/输入真实交互**：上述操作均通过 `SendInput` 鼠标点击/键入在真实开始菜单窗口中完成；面板为真实 XAML ContentDialog，截图显示路径、子分类、应用与管理控件正常渲染（`s7-browser2.png`、`s7-created.png`、`s7-subai-added.png`、`s7-sub2.png`、`s7-del-confirm.png` 等）。
+9. **压力与回归**：修复后重新安装，使用任务栏开始按钮点击完成 100 次打开/关闭：`elapsed=71.4s failOpen=0 failClose=0 hostOk=True logBad=0`；StartMenuExperienceHost 重启与 Explorer 重启后自动注入 `injected=True running=True`；`apps=50`、日志无 `card sync failed` / `stack failed` / `unknown exception`。
+10. **自动化测试**：`UNIT_TESTS pass=546 fail=0`（新增树模型/深层/迁移/随机不变量测试约 168 项）、`SECURITY 43 / RELEASE_TRUST 37 / WATCHER 4 / BOOTSTRAP 50 / INSTALL 417 / LIFECYCLE PASS / ALL_TESTS_PASSED`。
+
+### 7.4 剩余限制
+
+- 分类管理面板是原生 Start Menu 展开面板的适配层（原生展开只渲染 tile/Suite，不能渲染子分类 VM）；多层嵌套的导航与子分类管理在面板内完成，未改变原生根卡片/展开语义。
+- 浏览器「移动应用」与「递归删除」按钮逻辑由单元测试覆盖模型；UI 点击已实测创建/添加/分类移动/提升删除/重命名路径；递归删除与移动应用按钮的实机逐项点击验证建议在最终 1.0.0 阶段补测截图。
+- 原生 `StartMenu.dll` 其它版本、DPI、多显示器仍未验证。

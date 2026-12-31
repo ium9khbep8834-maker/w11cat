@@ -951,10 +951,12 @@ static void TestCategoryTree() {
     bad.customs.push_back({L"d", L"D", L"cat:-1", {}});
     bad.customs.push_back({L"a", L"ADup", L"", {}});
     bad.customs.push_back({L"bad id!", L"BadId", L"", {}});
+    bad.appDest[L"GhostApp"] = L"custom:missing";
     CHECK(!ValidateCategoryTree(bad).empty(), "tree normalize: broken tree reports issues");
     std::vector<std::wstring> warns = NormalizeCategoryTree(bad);
     CHECK(!warns.empty(), "tree normalize: warnings emitted");
     CHECK(ValidateCategoryTree(bad).empty(), "tree normalize: repaired tree passes validation");
+    CHECK(!bad.appDest.count(L"GhostApp"), "tree normalize: appDest pointing to missing custom node cleared with warning");
     CHECK(FindCustomNode(bad, L"custom:a") && FindCustomNode(bad, L"custom:b") && FindCustomNode(bad, L"custom:c") && FindCustomNode(bad, L"custom:d"), "tree normalize: valid/repairable nodes preserved");
     CHECK(TreeHasUniqueIds(bad), "tree normalize: unique ids after cleanup");
     Config bad2 = bad; NormalizeCategoryTree(bad2);

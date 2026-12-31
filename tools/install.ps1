@@ -30,7 +30,10 @@ if (-not $DllSource) { $DllSource = Join-Path $repo 'dist\w11cat.dll' }
 $watchSource = Join-Path $repo 'dist\w11cat-watch.exe'
 $sumsSource = Join-Path $repo 'dist\SHA256SUMS.txt'
 $releaseJsonPath = Join-Path $repo 'release\release.json'
-$version = '1.0.1'
+$versionFile = Join-Path $repo 'VERSION'
+if (-not (Test-Path -LiteralPath $versionFile -PathType Leaf)) { throw ('安装包缺少 VERSION 文件：' + $versionFile) }
+$version = ([System.IO.File]::ReadAllText($versionFile, [System.Text.Encoding]::UTF8)).Trim()
+if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw ('VERSION 文件格式非法：' + $version) }
 $sourceCommit = ''
 if (-not $InstallDir) { $InstallDir = Join-Path $env:LOCALAPPDATA 'w11cat' }
 $installLogDir = ''
@@ -54,6 +57,7 @@ try {
     if ([string]$release.product -ne 'w11cat') { throw 'release.json product mismatch' }
     if ([string]$release.version -ne $version) { throw ("release.json version mismatch: " + [string]$release.version) }
     $sourceCommit = [string]$release.sourceCommit
+    if ($sourceCommit -notmatch '^[0-9a-f]{40}$') { throw ('release.json sourceCommit 非法（需要 40 位提交哈希）：' + $sourceCommit) }
     $expectedDll = Get-ExpectedHashFromSums -SumsPath $sumsSource -FileName 'w11cat.dll'
     $expectedWatch = Get-ExpectedHashFromSums -SumsPath $sumsSource -FileName 'w11cat-watch.exe'
     if (-not $expectedDll -or -not $expectedWatch) { throw 'SHA256SUMS.txt 缺少 w11cat.dll 或 w11cat-watch.exe 的哈希' }

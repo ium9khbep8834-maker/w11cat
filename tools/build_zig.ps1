@@ -28,6 +28,20 @@ if (-not $ZigPath) {
 }
 Write-Output "zig: $ZigPath"
 
+# Single source of truth for the product version (repo root VERSION).
+$versionFile = Join-Path $root 'VERSION'
+if (-not (Test-Path -LiteralPath $versionFile -PathType Leaf)) { throw 'VERSION file missing' }
+$productVersion = ([System.IO.File]::ReadAllText($versionFile, [System.Text.Encoding]::UTF8)).Trim()
+if ($productVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "VERSION has invalid format: $productVersion" }
+$versionHeader = Join-Path $build 'version_gen.h'
+$versionHeaderText = @(
+    '// Generated from repo root VERSION by tools/build_zig.ps1. Do not edit.'
+    '#pragma once'
+    ('#define W11CAT_PRODUCT_VERSION L"' + $productVersion + '"')
+) -join "`n"
+[System.IO.File]::WriteAllText($versionHeader, $versionHeaderText + "`n", (New-Object System.Text.UTF8Encoding($false)))
+Write-Output "version: $productVersion"
+
 $kits = 'C:\Program Files (x86)\Windows Kits\10'
 if (-not $SdkVersion) {
     $SdkVersion = Get-ChildItem "$kits\Include" -Directory -ErrorAction SilentlyContinue |
@@ -95,7 +109,7 @@ $args = @(
     '-DUNICODE', '-D_UNICODE', '-fms-extensions',
     '-Wno-nonportable-include-path', '-Wno-ignored-attributes', '-Wno-unknown-attributes',
     '-Wno-unused-parameter', '-Wno-unused-variable', '-Wno-sign-compare', '-Wno-missing-field-initializers',
-    '-I', $inc, '-I', (Join-Path $root 'src\w11cat'), '-I', (Join-Path $mh 'include'), '-I', (Join-Path $sdkInc 'cppwinrt'),
+    '-I', $inc, '-I', (Join-Path $root 'src\w11cat'), '-I', $build, '-I', (Join-Path $mh 'include'), '-I', (Join-Path $sdkInc 'cppwinrt'),
     '-L', $zlib
 )
 $args += $dllSources

@@ -116,3 +116,23 @@ README 一键命令（CMD 粘贴，内联逻辑只做下载 + 固定哈希校验
 - 新增 `tests/test_release_trust.ps1`：37 项（RSA 签名/错误密钥/篡改/截断/空签名/畸形公钥、清单签名文件、字段绑定、缺失字段、key-info 指纹、sign_release 签名与拒绝仓库内密钥/不匹配密钥、make_bootstrap 校验与占位符替换/语法）。
 - 重写 `tests/test_bootstrap.ps1`：42 项（有效包、ZIP 篡改、清单篡改、错误密钥、缺签名、错误版本/提交/keyId/product/format、ZIP 大小/SHA 不符、路径穿越/绝对路径/反斜杠/越界根目录、缺失固定安装脚本、ZIP 内额外脚本不执行、解压产物与清单不一致、release.json 不一致、镜像失败切换、坏镜像版本切换、所有源失败清理、安装器退出码透传、临时目录清理）。
 - 结果：`RELEASE_TRUST_TESTS pass=37 fail=0`，`BOOTSTRAP_TESTS pass=42 fail=0`。
+
+## 3. 阶段 6.2 版本、构建元数据与分发产物统一
+
+### 3.1 单一版本来源
+
+- 仓库根 `VERSION`（当前 `1.1.0`）是唯一版本来源。
+- `tools/build_zig.ps1` 从 `VERSION` 生成 `build/version_gen.h`，DLL 编译时内嵌并在启动日志输出 `w11cat v1.1.0 attach ...`（不新增导出、不改变 Hook/RVA/ABI）。
+- `tools/make_release.ps1` 从 `VERSION` 读取版本；`tools/install.ps1` 从安装包内 `VERSION` 读取版本并与 `release/release.json` 校验；README 版本由 `verify_release.ps1` 与 `VERSION` 对照。
+- `release/release.json` 去除 GitHub Release 语义（`releaseTag` 移除），新增 `sourceTreeClean`、`buildConfiguration`、`distribution`（模式、固定 tag、bootstrap 哈希、源列表、镜像列表、keyId）；`signature` 明确标注为 Authenticode 未签名，独立真实性由离线 RSA 签名清单承担。
+
+### 3.2 构建与清单生成
+
+- `make_release.ps1`：绑定 `-SourceCommit`（40 位 commit）；`-Final` 要求 `src/tools/tests/VERSION` 工作树干净且与 `-SourceCommit` 一致、VERSION 与提交内一致、build 产物与 dist 一致、watcher 内嵌哈希一致，并强制真实签名（拒绝 `-SkipSign`）。
+- 生成顺序：bootstrap（内置公钥/keyId/版本/源码提交/源列表）→ `dist/SHA256SUMS.txt`（仅含 ZIP 内文件，避免哈希环）→ `release/release.json` → 确定性 ZIP（根目录 `w11cat-1.1.0/`，固定时间戳，排除 docs/ci/历史 zip/manifest 自身）→ 签名清单 `release-manifest.json/.sig`。
+- `verify_release.ps1` 重写为全链校验：VERSION ↔ release.json ↔ dist 二进制/哈希 ↔ `expected_dll_hash.h` ↔ 公钥/密钥元数据 ↔ 清单签名与字段 ↔ ZIP 结构及包内文件逐项哈希 ↔ bootstrap 可按模板重新生成且逐字节一致 ↔ README 固定 URL/哈希且无 IEX/Release/master 依赖。
+
+### 3.3 本子阶段状态
+
+- 工具链与测试先落盘；正式 `dist/` 更新、最终 `sourceCommit` 绑定与 `verify_release.ps1` 通过将在最终构建提交（阶段 6.6 收尾）完成，避免中间提交出现“新脚本装旧包”。
+- 当前构建：DLL 967680 字节 `82e6997e364c8bb1bb5c1fc2326cfcecead364a2258d17c925ef21d93ce8995d`（构建于 6.2 工具链；最终提交会重新构建并记录最终哈希）。

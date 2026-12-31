@@ -77,6 +77,7 @@ namespace wst = winrt::Windows::Storage;
 
 #include "core/log.h"
 #include "core/perf.h"
+#include "version_gen.h"
 #include "platform/file_utils.h"
 #include "platform/winrt_class.h"
 #include "model/json.h"
@@ -3211,7 +3212,7 @@ static DWORD WINAPI WorkerMain() {
     if (logEnabled) {
         if ((logDir + L"\\" + logName).size() > 900 || !OpenLogFile(logDir, logName)) logEnabled = false;
     }
-    Log(L"==== w11cat attach pid=%lu ====", GetCurrentProcessId());
+    Log(L"==== w11cat v%ls attach pid=%lu ====", W11CAT_PRODUCT_VERSION, GetCurrentProcessId());
     w11perf::Init(dataDir);
     if (settingsUnsafe) Log(L"[cfg] settings.json contains unsafe/invalid fields; defaults used for those fields");
     {

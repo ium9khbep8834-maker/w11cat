@@ -299,4 +299,16 @@
 
 ### 3.2 窗口事件重复注册与生命周期清理（R5）
 
-（待本子阶段完成后补充。）
+- `src/w11cat/w11cat.cpp`：`InstallWindowEventsOnce` 保存 `XamlWindow.Activated`、`CoreWindow.VisibilityChanged`、`CoreWindow.Activated` 的 `event_token` 以及窗口/CoreWindow 对象；新增 `RevokeWindowEventsOnThread()`，在 `StopUiResourcesOnThread()`（卸载的 UI 线程清理步骤）撤销全部已注册事件并释放窗口引用、清零 token/标志、记录 `[win] window events revoked`；`ResetRuntimeStateForInit` 不再无条件把 `g_windowEventsInstalled` 置 false，避免同进程 uninstall→initialize 时旧 handler 未撤销又重复注册。
+- 行为保持：正常首次初始化仍注册一次（日志 `[win] window events installed`），CoreWindow 可见性事件继续更新 `g_menuVisible` 并驱动菜单隐藏时对话框处理；事件回调内容未改。
+- 边界：若卸载时 UI 线程在 1.5s 内完全不可达，`StopUiResources` 保留既有降级日志，撤销会留到宿主进程退出；该路径下标志不被错误清零，不会因重复初始化产生第二次注册。
+- 构建：DLL 967680 字节，SHA-256 `e1fc32d35910de90ae601c0503cb01681a8b51f8c48c099e6209eee677e23f7b`；watcher 439808 字节，SHA-256 `80beae631b3fc2a1ba493e6bf4ed01f78207e31290590e10f4ba0ca1a557c2c5`（内嵌哈希一致）。
+- 自动化：`UNIT_TESTS pass=378`、`SECURITY 43`、`WATCHER 4`、`BOOTSTRAP 6`、`INSTALL 407`、`LIFECYCLE PASS`、`ALL_TESTS_PASSED`。
+- 实机（Win11 26300，临时包）：重新安装并打开开始菜单，日志出现 `[life] running`、`[win] window events installed`，菜单打开/关闭与类别卡片布局正常（`build/s5-52-windowevents.png`，未提交）。
+
+### 3.3 5.2 剩余风险处置说明
+
+- R6（Reset 跨线程清空 XAML 对象）：仅在同一宿主进程内强制重初始化时出现；正常启动/宿主重启为进程级重建，5.3 通过 StartMenuExperienceHost/Explorer 重启覆盖；本阶段不做大范围 UI 线程所有权重构，保留为已知边界。
+- R7 锁顺序复审：`SyncVectorItems` 只操作 WinRT 集合，不取任何新锁；`g_stackMu` 仍在 snapshot 采集锁释放后获取，未扩大临界区；未出现锁顺序反转。
+- R11（GDI/内存是否回落）：留待 5.3 长时间浸泡与重复开关数据判定。
+- 阶段 5.2 两个独立提交：卡片异常恢复 `ade25e7`（5.2-A）与窗口事件撤销（5.2-B，见最终提交清单）。

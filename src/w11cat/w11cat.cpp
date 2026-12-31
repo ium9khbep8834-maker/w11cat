@@ -271,6 +271,16 @@ static DWORD g_workerThreadId = 0;
 static std::mutex g_lifeMu;
 static bool g_mhInitialized = false;
 static bool g_windowEventsInstalled = false;
+// Window/CoreWindow event tokens so a re-initialization in the same host does
+// not leave old handlers attached (and therefore cannot register duplicates).
+static wux::Window g_evWindow{nullptr};
+static wuc::CoreWindow g_evCoreWindow{nullptr};
+static winrt::event_token g_evWinActivated{};
+static winrt::event_token g_evCoreVisibility{};
+static winrt::event_token g_evCoreActivated{};
+static bool g_evHasWinActivated = false;
+static bool g_evHasCoreVisibility = false;
+static bool g_evHasCoreActivated = false;
 
 // 每个 Hook 入口都必须在最前面创建 HookCallScope：
 //  - 先递增 g_hookActive，再检查状态，保证卸载等待期间不会有未计数的回调在跑；
@@ -1583,7 +1593,7 @@ static void InstallWindowEventsOnce() {
         auto w = wux::Window::Current();
         if (!w) return;
         try {
-            w.Activated([](wf::IInspectable const&, wuc::WindowActivatedEventArgs const& a) {
+            auto tok = w.Activated([](wf::IInspectable const&, wuc::WindowActivatedEventArgs const& a) {
                 Log(L"[win] XamlWindow.Activated state=%d", (int)a.WindowActivationState());
                 // 窗口失活：如果前台已经不是开始菜单（点了桌面/其它窗口）→ 立刻 Hide 对话框。
                 // 若是切到 SearchHost（开始菜单仍开着）不算收起，不能误关。
@@ -1591,21 +1601,29 @@ static void InstallWindowEventsOnce() {
                     HideCurrentDialog(L"window deactivated");
                 }
             });
+            g_evWindow = w;
+            g_evWinActivated = tok;
+            g_evHasWinActivated = true;
         } catch (...) { LogUnknownException(__LINE__); }
         try {
             auto cw = w.CoreWindow();
             if (cw) {
-                cw.VisibilityChanged([](wuc::CoreWindow const&, wuc::VisibilityChangedEventArgs const& a) {
+                auto vtok = cw.VisibilityChanged([](wuc::CoreWindow const&, wuc::VisibilityChangedEventArgs const& a) {
                     g_menuVisible = a.Visible();
                     Log(L"[win] CoreWindow.VisibilityChanged visible=%d", a.Visible() ? 1 : 0);
                     if (!a.Visible()) HideCurrentDialog(L"corewindow hidden");
                 });
-                cw.Activated([](wuc::CoreWindow const&, wuc::WindowActivatedEventArgs const& a) {
+                g_evCoreWindow = cw;
+                g_evCoreVisibility = vtok;
+                g_evHasCoreVisibility = true;
+                auto atok = cw.Activated([](wuc::CoreWindow const&, wuc::WindowActivatedEventArgs const& a) {
                     Log(L"[win] CoreWindow.Activated state=%d", (int)a.WindowActivationState());
                     if (a.WindowActivationState() == wuc::CoreWindowActivationState::Deactivated && !g_pickerBusy.load() && !IsStartMenuForeground()) {
                         HideCurrentDialog(L"corewindow deactivated");
                     }
                 });
+                g_evCoreActivated = atok;
+                g_evHasCoreActivated = true;
             }
         } catch (...) { LogUnknownException(__LINE__); }
         {
@@ -1619,6 +1637,31 @@ static void InstallWindowEventsOnce() {
     } catch (hresult_error const& e) {
         Log(L"[win] install events hresult 0x%08X", (unsigned)e.code().value);
     } catch (...) { LogUnknownException(__LINE__); }
+}
+
+static void RevokeWindowEventsOnThread() {
+    if (!g_windowEventsInstalled && !g_evWindow && !g_evCoreWindow) return;
+    if (g_evWindow && g_evHasWinActivated) {
+        try { g_evWindow.Activated(g_evWinActivated); } catch (hresult_error const& e) { Log(L"[win] revoke XamlWindow.Activated hresult 0x%08X", (unsigned)e.code().value); } catch (...) { LogUnknownException(__LINE__); }
+    }
+    if (g_evCoreWindow) {
+        if (g_evHasCoreVisibility) {
+            try { g_evCoreWindow.VisibilityChanged(g_evCoreVisibility); } catch (hresult_error const& e) { Log(L"[win] revoke CoreWindow.VisibilityChanged hresult 0x%08X", (unsigned)e.code().value); } catch (...) { LogUnknownException(__LINE__); }
+        }
+        if (g_evHasCoreActivated) {
+            try { g_evCoreWindow.Activated(g_evCoreActivated); } catch (hresult_error const& e) { Log(L"[win] revoke CoreWindow.Activated hresult 0x%08X", (unsigned)e.code().value); } catch (...) { LogUnknownException(__LINE__); }
+        }
+    }
+    g_evWindow = nullptr;
+    g_evCoreWindow = nullptr;
+    g_evWinActivated = {};
+    g_evCoreVisibility = {};
+    g_evCoreActivated = {};
+    g_evHasWinActivated = false;
+    g_evHasCoreVisibility = false;
+    g_evHasCoreActivated = false;
+    g_windowEventsInstalled = false;
+    Log(L"[win] window events revoked");
 }
 static wuxc::StackPanel MakePanel() {
     wuxc::StackPanel p;
@@ -3020,7 +3063,9 @@ static void ResetRuntimeStateForInit() {
     g_lastSummary.clear();
     g_smokeApplied = false;
     g_dlgFgTimer = nullptr;
-    g_windowEventsInstalled = false;
+    // g_windowEventsInstalled / event tokens are managed by RevokeWindowEventsOnThread
+    // on the UI thread during uninstall; resetting the flag here without revoking
+    // would duplicate handlers on same-process re-initialization.
     g_hookActive.store(0);
     g_lastApplyMs.store(0);
     g_getDisplayNameOrig = nullptr;
@@ -3044,6 +3089,7 @@ static void ResetRuntimeStateForInit() {
 }
 
 static void StopUiResourcesOnThread() {
+    RevokeWindowEventsOnThread();
     try { if (g_dlgFgTimer) g_dlgFgTimer.Stop(); } catch (hresult_error const& e) { Log(L"[life] stop timer hresult 0x%08X", (unsigned)e.code().value); } catch (...) { Log(L"[life] stop timer failed (unknown exception)"); }
     g_dlgFgTimer = nullptr;
     if (g_currentDialog && g_pendingDialogOp) {

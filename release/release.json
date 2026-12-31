@@ -1,8 +1,8 @@
 {
     "product":  "w11cat",
-    "version":  "1.1.0",
-    "sourceCommit":  "5c3416a7c79ec6a533f8315f8049b888666b8d27",
-    "builtAtUtc":  "2026-12-31T07:14:31Z",
+    "version":  "1.1.1",
+    "sourceCommit":  "c47ac20aa0c4d36ecde49bc66da49c8e096c67df",
+    "builtAtUtc":  "2026-12-31T09:08:18Z",
     "buildConfiguration":  "Release",
     "sourceTreeClean":  true,
     "buildArgs":  "-target x86_64-windows-gnu -std=c++20 -O2 -shared -DUNICODE -D_UNICODE (see tools/build_zig.ps1)",
@@ -17,11 +17,11 @@
                   },
     "artifacts":  {
                       "w11cat.dll":  {
-                                         "sha256":  "82e6997e364c8bb1bb5c1fc2326cfcecead364a2258d17c925ef21d93ce8995d",
-                                         "size":  967680
+                                         "sha256":  "821d1f58b833d8d122166086c915716e5e4f7ff9fb9db7ef3c3704c2da22d49d",
+                                         "size":  1171968
                                      },
                       "w11cat-watch.exe":  {
-                                               "sha256":  "505d1967f98bd33c429cc4b725a01cf79106d91d358a544b98b9e8e4357b3035",
+                                               "sha256":  "57236518e7718c2603dc8e20e3db162b2f4a25fed005c22f93c36539fcf57f1e",
                                                "size":  439808
                                            }
                   },
@@ -34,11 +34,11 @@
                   },
     "distribution":  {
                          "mode":  "fixed-version-raw",
-                         "tag":  "v1.1.0",
+                         "tag":  "v1.1.1",
                          "bootstrap":  "dist/bootstrap.ps1",
-                         "bootstrapSha256":  "eb5d054c0b5a4e2ee1858da3d8a4177f9d0549ce87708eee9bed8cf0429169ab",
+                         "bootstrapSha256":  "91115d4514efcd0f6fdea44b13badecc01b4600a453b682bfb70846ffea61472",
                          "sources":  [
-                                         "https://raw.githubusercontent.com/ium9khbep8834-maker/w11cat/v1.1.0/dist",
+                                         "https://raw.githubusercontent.com/ium9khbep8834-maker/w11cat/v1.1.1/dist",
                                          "https://api.github.com/repos/ium9khbep8834-maker/w11cat/contents/dist"
                                      ],
                          "mirrors":  [
@@ -46,5 +46,5 @@
                                      ],
                          "keyId":  "w11cat-release-2026-rsa2048"
                      },
-    "requiresDllSha256":  "82e6997e364c8bb1bb5c1fc2326cfcecead364a2258d17c925ef21d93ce8995d"
+    "requiresDllSha256":  "821d1f58b833d8d122166086c915716e5e4f7ff9fb9db7ef3c3704c2da22d49d"
 }

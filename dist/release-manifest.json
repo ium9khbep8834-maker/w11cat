@@ -1,10 +1,10 @@
 {
     "formatVersion":  1,
     "product":  "w11cat",
-    "version":  "1.1.0",
-    "sourceCommit":  "5c3416a7c79ec6a533f8315f8049b888666b8d27",
+    "version":  "1.1.1",
+    "sourceCommit":  "c47ac20aa0c4d36ecde49bc66da49c8e096c67df",
     "keyId":  "w11cat-release-2026-rsa2048",
-    "buildId":  "2026-12-31T07:14:31Z",
+    "buildId":  "2026-12-31T09:08:18Z",
     "buildConfig":  "Release|x86_64-windows-gnu|cppwinrt|-O2",
     "toolchain":  {
                       "zig":  "0.15.2",
@@ -12,17 +12,17 @@
                   },
     "artifacts":  {
                       "zip":  {
-                                  "name":  "w11cat-1.1.0.zip",
-                                  "size":  860235,
-                                  "sha256":  "cd54a22d3b28cc269f539d6c01e0fdecdc66f3566bc33585c91db3e22eccc167"
+                                  "name":  "w11cat-1.1.1.zip",
+                                  "size":  958292,
+                                  "sha256":  "c1c35f7d4b5848e5cf8b6649c460a7c91bfa73dfd1437c949a8d7d73c06a8c9d"
                               },
                       "w11cat.dll":  {
-                                         "size":  967680,
-                                         "sha256":  "82e6997e364c8bb1bb5c1fc2326cfcecead364a2258d17c925ef21d93ce8995d"
+                                         "size":  1171968,
+                                         "sha256":  "821d1f58b833d8d122166086c915716e5e4f7ff9fb9db7ef3c3704c2da22d49d"
                                      },
                       "w11cat-watch.exe":  {
                                                "size":  439808,
-                                               "sha256":  "505d1967f98bd33c429cc4b725a01cf79106d91d358a544b98b9e8e4357b3035"
+                                               "sha256":  "57236518e7718c2603dc8e20e3db162b2f4a25fed005c22f93c36539fcf57f1e"
                                            }
                   }
 }

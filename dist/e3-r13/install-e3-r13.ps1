@@ -375,16 +375,21 @@ try {
     try { $null = Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256 } catch { throw 'Get-FileHash 不可用' }
 
     # write permission probe on install/config/backup parents
-    foreach ($probe in @(@($env:LOCALAPPDATA, 'LOCALAPPDATA'), @($InstallDir, '安装目录'), @($BackupRoot, '备份目录'))) {
+    $probeList = New-Object System.Collections.ArrayList
+    [void]$probeList.Add(@($env:LOCALAPPDATA, 'LOCALAPPDATA'))
+    if (Test-Path -LiteralPath $InstallDir -PathType Container) { [void]$probeList.Add(@($InstallDir, '安装目录')) }
+    else { [void]$probeList.Add(@($env:LOCALAPPDATA, '安装目录父目录')) }
+    if (Test-Path -LiteralPath $BackupRoot -PathType Container) { [void]$probeList.Add(@($BackupRoot, '备份目录')) }
+    else { [void]$probeList.Add(@($env:LOCALAPPDATA, '备份目录父目录')) }
+    foreach ($probe in $probeList) {
         $p = [string]$probe[0]; $label = [string]$probe[1]
         try {
-            if (-not (Test-Path -LiteralPath $p)) { New-Item -ItemType Directory -Force -Path $p | Out-Null }
             $tf = Join-Path $p ('.w11cat-write-test-' + [Guid]::NewGuid().ToString('N'))
             [System.IO.File]::WriteAllText($tf, 'x')
             Remove-Item -LiteralPath $tf -Force -ErrorAction SilentlyContinue
         } catch { throw ('没有写入权限：' + $label + ' -> ' + $p + '（' + $_.Exception.Message + '）') }
     }
-    Say '  · 写入权限检查通过'
+    Say '  · 写入权限检查通过（不会预先创建安装目录，保证备份能区分全新安装与已有安装）'
     $freeBytes = [int64]0
     try {
         $drv = New-Object System.IO.DriveInfo ([System.IO.Path]::GetPathRoot($env:LOCALAPPDATA))

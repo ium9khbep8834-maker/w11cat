@@ -8,6 +8,10 @@
 #include <vector>
 
 constexpr size_t kMaxCategoryDepth = 32;
+// Product-level nesting cap (stage 7.2-E: five levels, root = level 1).
+// Used by load normalization, create and move validation; kMaxCategoryDepth stays
+// as an internal safety bound for pure tree helpers.
+constexpr size_t kMaxProductCategoryDepth = 5;
 
 struct TreeResult {
     bool ok = false;

@@ -119,6 +119,32 @@ void ParseConfigFields(JVal const& root, Config& cfg) {
                     }
                 }
             }
+            // v4 optional "members": unified order of direct apps and direct child
+            // categories. [{"k":"app","v":"<app name>"},{"k":"cat","v":"custom:<id>"}]
+            if (auto const* ms = e.get("members"); ms && ms->t == JVal::T::Arr) {
+                for (auto const& m : ms->a) {
+                    if (c.members.size() >= kMaxAppsPerCustom + kMaxCustoms) break;
+                    if (m.t != JVal::T::Obj) continue;
+                    std::wstring k = U82W(m.str("k"));
+                    std::wstring v = U82W(m.str("v"));
+                    if (v.empty() || v.size() > kMaxNameLen * 3) continue;
+                    CategoryMember mm;
+                    if (k == L"app") {
+                        if (v.size() > kMaxNameLen) continue;
+                        mm.isCategory = false;
+                    } else if (k == L"cat") {
+                        if (v.size() > kMaxKeyLen || !IsCustomKey(v) || !IsValidCustomId(v.substr(7))) continue;
+                        mm.isCategory = true;
+                    } else {
+                        continue;
+                    }
+                    bool dup = false;
+                    for (auto const& ex : c.members) if (ex.isCategory == mm.isCategory && ex.ref == v) { dup = true; break; }
+                    if (dup) continue;
+                    mm.ref = v;
+                    c.members.push_back(std::move(mm));
+                }
+            }
             seenIds.insert(c.id);
             cfg.customs.push_back(std::move(c));
         }
@@ -224,6 +250,43 @@ ConfigLoadStatus LoadConfigLocked() {
         std::vector<std::wstring> warns = NormalizeCategoryTree(g_cfg);
         for (auto const& w : warns) Log(L"[cfg] category tree normalized: %ls", w.c_str());
     }
+    // v4 member-model sanitize + back-compat derivation. Runs after tree repair so
+    // child references can be validated against surviving nodes.
+    {
+        for (auto& c : g_cfg.customs) {
+            std::wstring myKey = CustomKey(c.id);
+            if (c.members.empty()) {
+                // v1/v2/v3 semantics: direct child categories in customs order, then apps.
+                for (auto const& ck : ChildKeysOf(g_cfg, myKey)) c.members.push_back(CategoryMember{true, ck});
+                for (auto const& an : c.apps) c.members.push_back(CategoryMember{false, an});
+            } else {
+                // Validate: cat refs must point at a direct child; unknown refs dropped.
+                std::vector<CategoryMember> kept;
+                for (auto const& m : c.members) {
+                    if (!m.isCategory) { kept.push_back(m); continue; }
+                    CustomCategory const* ch = FindCustomIn(g_cfg, m.ref);
+                    if (ch && ch->parent == myKey) kept.push_back(m);
+                    else Log(L"[cfg] members: dropped invalid child ref '%ls' in %ls", m.ref.c_str(), myKey.c_str());
+                }
+                c.members.swap(kept);
+            }
+            // Keep every direct child and every configured app reachable through the
+            // unified order (append missing ones at the end; keeps v3 flows working).
+            for (auto const& ck : ChildKeysOf(g_cfg, myKey)) {
+                bool found = false;
+                for (auto const& m : c.members) if (m.isCategory && m.ref == ck) { found = true; break; }
+                if (!found) c.members.push_back(CategoryMember{true, ck});
+            }
+            for (auto const& an : c.apps) {
+                bool found = false;
+                for (auto const& m : c.members) if (!m.isCategory && m.ref == an) { found = true; break; }
+                if (!found) c.members.push_back(CategoryMember{false, an});
+            }
+            // apps[] stays the back-compat view: app refs in member order.
+            c.apps.clear();
+            for (auto const& m : c.members) if (!m.isCategory) c.apps.push_back(m.ref);
+        }
+    }
     if (version < kCurrentConfigVersion) {
         Log(L"[cfg] migrated config from version %d to %d in memory (written on next save)", version, kCurrentConfigVersion);
         return ConfigLoadStatus::Migrated;
@@ -241,6 +304,12 @@ std::string SerializeConfigLocked() {
         for (size_t k = 0; k < c.apps.size(); k++) {
             if (k) j += ", ";
             j += "\"" + JEsc(W2U8(c.apps[k])) + "\"";
+        }
+        j += "], \"members\": [";
+        for (size_t k = 0; k < c.members.size(); k++) {
+            auto const& m = c.members[k];
+            if (k) j += ", ";
+            j += (m.isCategory ? "{\"k\": \"cat\", \"v\": \"" : "{\"k\": \"app\", \"v\": \"") + JEsc(W2U8(m.ref)) + "\"}";
         }
         j += "]}";
     }

@@ -17,6 +17,14 @@ struct NativeGroupSnapshot {
     std::vector<AppId> appIds;
 };
 
+// One entry of a group's unified member order (stage 7.2-E3): direct child
+// category or direct app. Pure data; resolution to live objects happens in the
+// production sync layer.
+struct GroupMember {
+    bool isCategory = false;
+    std::wstring ref;   // "custom:<id>" when isCategory, else app display name
+};
+
 // Desired content of one group (native or custom) derived purely from config + registry.
 struct GroupPlan {
     std::wstring key;            // "cat:N" or "custom:<id>"
@@ -25,6 +33,7 @@ struct GroupPlan {
     bool existsInNative = false; // native group present in the current snapshot
     int nativeCat = -1;
     std::vector<AppId> appIds;   // desired apps in display order
+    std::vector<GroupMember> members; // unified order: child categories + apps (custom: full order; native: our child categories)
 };
 
 struct DesiredState {
@@ -42,6 +51,11 @@ std::wstring EffectiveDestKey(Config const& cfg, AppEntry const& appEntry);
 std::wstring EffectiveDestByName(Config const& cfg, AppRegistry const& reg, std::wstring const& appName);
 
 std::wstring DisplayNameForGroup(Config const& cfg, std::wstring const& key, std::wstring const& nativeNameFallback);
+
+// Unified member order for a group (pure). Custom: CustomCategory::members
+// (v4; derived at load for v1/v2/v3). Native: our custom child categories in
+// config order; native items are not owned by this model.
+std::vector<GroupMember> UnifiedMembersFor(Config const& cfg, std::wstring const& key);
 
 // Pure desired-state computation. Deterministic and side-effect free.
 DesiredState BuildDesiredState(Config const& cfg, AppRegistry const& reg,

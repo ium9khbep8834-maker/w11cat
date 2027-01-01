@@ -60,6 +60,22 @@ std::wstring DisplayNameForGroup(Config const& cfg, std::wstring const& key, std
     return nativeNameFallback;
 }
 
+std::vector<GroupMember> UnifiedMembersFor(Config const& cfg, std::wstring const& key) {
+    std::vector<GroupMember> out;
+    if (IsCustomKey(key)) {
+        if (auto const* c = FindCustomIn(cfg, key)) {
+            for (auto const& m : c->members) out.push_back(GroupMember{m.isCategory, m.ref});
+        }
+        return out;
+    }
+    // Native category: only our custom child categories are managed; native items
+    // keep their own order (never reordered or dropped by w11cat).
+    for (auto const& c : cfg.customs) {
+        if (c.parent == key) out.push_back(GroupMember{true, CustomKey(c.id)});
+    }
+    return out;
+}
+
 DesiredState BuildDesiredState(Config const& cfg, AppRegistry const& reg,
                                std::vector<NativeGroupSnapshot> const& nativeGroups) {
     DesiredState out;
@@ -95,6 +111,7 @@ DesiredState BuildDesiredState(Config const& cfg, AppRegistry const& reg,
         for (AppId id : order) {
             if (dest[id] == p.key) p.appIds.push_back(id);
         }
+        p.members = UnifiedMembersFor(cfg, p.key);
         if (!AppListsEqual(ng.appIds, p.appIds)) out.nativeChanges = true;
         out.nativeGroups.push_back(std::move(p));
     }
@@ -117,6 +134,7 @@ DesiredState BuildDesiredState(Config const& cfg, AppRegistry const& reg,
         for (AppId id : order) {
             if (dest[id] == p.key) addUnique(id);
         }
+        p.members = UnifiedMembersFor(cfg, p.key);
         out.customGroups.push_back(std::move(p));
     }
     return out;

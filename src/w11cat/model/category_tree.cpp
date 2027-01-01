@@ -249,7 +249,7 @@ std::vector<std::wstring> NormalizeCategoryTree(Config& cfg) {
         for (auto& c : cfg.customs) {
             if (c.parent.empty()) continue;
             size_t d = DepthRaw(cfg, CustomKey(c.id));
-            if (d == 0 || d > kMaxCategoryDepth) {
+            if (d == 0 || d > kMaxProductCategoryDepth) {
                 warns.push_back(L"node " + CustomKey(c.id) + L": depth exceeds limit -> root");
                 c.parent.clear();
                 fixed = true;
@@ -278,7 +278,7 @@ TreeResult CreateCustomUnder(Config& cfg, std::wstring const& id, std::wstring c
     }
     if (!ParentExists(cfg, parent)) return {false, L"parent does not exist"};
     size_t base = parent.empty() ? 0 : DepthRaw(cfg, parent);
-    if (base + 1 > kMaxCategoryDepth) return {false, L"max depth reached"};
+    if (base + 1 > kMaxProductCategoryDepth) return {false, L"max depth reached"};
     CustomCategory c;
     c.id = id;
     c.name = name;
@@ -316,7 +316,7 @@ TreeResult MoveCustom(Config& cfg, std::wstring const& key, std::wstring const& 
         }
     }
     size_t newBase = newParent.empty() ? 0 : DepthRaw(cfg, newParent);
-    if (newBase + 1 + relHeight > kMaxCategoryDepth) return {false, L"max depth reached"};
+    if (newBase + 1 + relHeight > kMaxProductCategoryDepth) return {false, L"max depth reached"};
     c->parent = newParent;
     return {true, L""};
 }

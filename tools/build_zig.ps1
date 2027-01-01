@@ -33,6 +33,8 @@ $versionFile = Join-Path $root 'VERSION'
 if (-not (Test-Path -LiteralPath $versionFile -PathType Leaf)) { throw 'VERSION file missing' }
 $productVersion = ([System.IO.File]::ReadAllText($versionFile, [System.Text.Encoding]::UTF8)).Trim()
 if ($productVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "VERSION has invalid format: $productVersion" }
+# [stage 7.2-C local build copy] mark this artifact as a development build (not the official 1.1.0)
+$productVersion = '1.1.0-dev.7.2C-e3p-r13' 
 $versionHeader = Join-Path $build 'version_gen.h'
 $versionHeaderText = @(
     '// Generated from repo root VERSION by tools/build_zig.ps1. Do not edit.'

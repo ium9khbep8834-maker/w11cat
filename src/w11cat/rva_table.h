@@ -36,6 +36,14 @@ inline constexpr BYTE  SIG_SEEALL_TAPPED[8] = {0x48,0x89,0x5C,0x24,0x10,0x57,0x4
 inline constexpr DWORD RVA_ON_CATEGORY_OPENED = 0x11DC6C;
 inline constexpr BYTE  SIG_ON_CATEGORY_OPENED[8] = {0x40,0x53,0x48,0x83,0xEC,0x40,0x48,0x8B};
 
+// [E3] UniversalTileContainer::GoToSubLevel（this, AllAppsVM, HSTRING suiteDisplayName）：
+// 原生子级打开/弹层重绑定入口（0x1F2D70 OnItemClick 内部调用；E2-R3 反汇编证据）
+inline constexpr DWORD RVA_UTC_GOTO_SUBLEVEL = 0x1EC930;
+
+// [FIX3C] UniversalTileContainer::OnItemClick（self, sender, args）：Suite 点击接管点
+inline constexpr DWORD RVA_UNIVTILE_ON_ITEMCLICK = 0x1F2D70;
+inline constexpr BYTE  SIG_UNIVTILE_ON_ITEMCLICK[8] = {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x74};
+
 inline constexpr DWORD RVA_CC_ON_APPLY_TEMPLATE = 0x11D01C;
 inline constexpr BYTE  SIG_CC_ON_APPLY_TEMPLATE[8] = {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x74};
 

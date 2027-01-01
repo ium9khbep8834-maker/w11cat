@@ -4,17 +4,26 @@
 #include <map>
 #include <mutex>
 
+// v4 unified member entry: one ordered list per category that mixes direct apps
+// and direct child categories. `isCategory == false` -> `ref` is an app display
+// name; `true` -> `ref` is a "custom:<id>" key of a direct child.
+struct CategoryMember {
+    bool isCategory = false;
+    std::wstring ref;
+};
+
 struct CustomCategory {
     std::wstring id;
     std::wstring name;
     // Parent link: "" (root), "custom:<id>" or "cat:<N>". Single source of truth
     // for the category tree; children are always derived from this field.
     std::wstring parent;
-    std::vector<std::wstring> apps;
+    std::vector<std::wstring> apps;      // back-compat view: apps in member order
+    std::vector<CategoryMember> members; // v4 unified order; empty -> derived from parent/apps (v3 semantics)
 };
 struct Config {
     // In-memory config always reflects the current schema (kCurrentConfigVersion).
-    // Older on-disk versions (v1 / legacy without version) are migrated on load;
+    // Older on-disk versions (v1 / v2 / v3) are migrated on load;
     // newer unknown versions put the store into read-only recovery mode.
     std::vector<CustomCategory> customs;
     std::map<std::wstring, std::wstring> renames;                        // catKey -> display name
@@ -30,9 +39,11 @@ enum class ConfigLoadStatus {
     UnsupportedVersion,  // file from a newer version preserved untouched; read-only defaults
 };
 
-// v3 adds CustomCategory::parent (nested categories). v1/v2 load unchanged with
-// parent == "" and are written back as v3 on the next user-initiated save.
-constexpr int kCurrentConfigVersion = 3;
+// v3 added CustomCategory::parent (nested categories). v4 adds the unified
+// members order (apps + child categories interleaved); v1/v2/v3 load unchanged
+// with members derived from parent/apps order and are written back as v4 on the
+// next user-initiated save.
+constexpr int kCurrentConfigVersion = 4;
 
 extern std::recursive_mutex g_cfgMu;
 extern Config g_cfg;
